@@ -165,6 +165,51 @@ impl Library {
         removed
     }
 
+    /// Removes items located under `folder` unless they are still covered by one
+    /// of `kept_folders`, returning the removed items.
+    pub fn remove_in_folder(&mut self, folder: &Path, kept_folders: &[PathBuf]) -> Vec<Media> {
+        let mut removed = Vec::new();
+        let mut kept = Vec::with_capacity(self.items.len());
+        for item in self.items.drain(..) {
+            let item_path = Path::new(&item.path);
+            let in_removed = item_path.starts_with(folder);
+            let in_kept = kept_folders.iter().any(|k| item_path.starts_with(k));
+            if in_removed && !in_kept {
+                removed.push(item);
+            } else {
+                kept.push(item);
+            }
+        }
+        self.items = kept;
+        removed
+    }
+
+    /// For items located inside any folder in `scanned_folders`, removes those
+    /// missing from `discovered_paths` while leaving standalone items outside
+    /// `scanned_folders` untouched. Returns the removed items.
+    pub fn prune_missing_in_folders(
+        &mut self,
+        scanned_folders: &[PathBuf],
+        discovered_paths: &HashSet<String>,
+    ) -> Vec<Media> {
+        if scanned_folders.is_empty() {
+            return Vec::new();
+        }
+        let mut removed = Vec::new();
+        let mut kept = Vec::with_capacity(self.items.len());
+        for item in self.items.drain(..) {
+            let item_path = Path::new(&item.path);
+            let in_scanned = scanned_folders.iter().any(|f| item_path.starts_with(f));
+            if in_scanned && !discovered_paths.contains(&item.path) {
+                removed.push(item);
+            } else {
+                kept.push(item);
+            }
+        }
+        self.items = kept;
+        removed
+    }
+
     /// Saves atomically via a temp file in the target directory + `sync_all` +
     /// `rename`, never truncating the existing file in place.
     pub fn save(&self) -> Result<(), String> {
@@ -320,11 +365,14 @@ fn walk_dir_no_symlinks(
     Ok(())
 }
 
+pub const THUMBNAIL_CACHE_PREFIX: &str = "v2-";
+
 pub fn thumbnail_key(item: &Media) -> String {
     let mut hasher = Sha256::new();
+    hasher.update(THUMBNAIL_CACHE_PREFIX.as_bytes());
     hasher.update(item.path.as_bytes());
     hasher.update(item.modified.to_rfc3339().as_bytes());
-    format!("{:x}", hasher.finalize())
+    format!("{THUMBNAIL_CACHE_PREFIX}{:x}", hasher.finalize())
 }
 
 pub fn clock(seconds: f64) -> String {
@@ -584,5 +632,113 @@ mod tests {
         let reloaded = Library::load(&lib_path).expect("reload");
         assert_eq!(reloaded.items.len(), 1);
         assert_eq!(reloaded.items[0].path, "/tmp/b.mp4");
+    }
+
+    fn test_media(path: &str) -> Media {
+        Media {
+            path: path.into(),
+            title: path.into(),
+            size: 100,
+            modified: Utc::now(),
+            position: 0.0,
+            duration: 60.0,
+            last_played: None,
+            favorite: false,
+        }
+    }
+
+    #[test]
+    fn remove_in_folder_handles_nested_and_overlapping_kept_folders() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut lib = Library::load(dir.path().join("library.json")).expect("load");
+        lib.items = vec![
+            test_media("/media/videos/root.mp4"),
+            test_media("/media/videos/fav/keep.mp4"),
+            test_media("/media/videos/other/drop.mp4"),
+            test_media("/media/videos2/sibling.mp4"),
+            test_media("/downloads/standalone.mp4"),
+        ];
+
+        // Removing `/media/videos` while `/media/videos/fav` remains configured
+        // must keep nested `/media/videos/fav/keep.mp4`, sibling `/media/videos2`,
+        // and standalone files.
+        let removed = lib.remove_in_folder(
+            Path::new("/media/videos"),
+            &[PathBuf::from("/media/videos/fav")],
+        );
+        let removed_paths: HashSet<String> = removed.into_iter().map(|m| m.path).collect();
+        assert_eq!(
+            removed_paths,
+            HashSet::from([
+                "/media/videos/root.mp4".to_owned(),
+                "/media/videos/other/drop.mp4".to_owned(),
+            ])
+        );
+        let remaining: Vec<&str> = lib.items.iter().map(|m| m.path.as_str()).collect();
+        assert_eq!(
+            remaining,
+            vec![
+                "/media/videos/fav/keep.mp4",
+                "/media/videos2/sibling.mp4",
+                "/downloads/standalone.mp4",
+            ]
+        );
+
+        // Removing a child folder while its parent is still kept removes nothing.
+        let removed_child = lib.remove_in_folder(
+            Path::new("/media/videos/fav"),
+            &[PathBuf::from("/media/videos")],
+        );
+        assert!(removed_child.is_empty());
+        assert_eq!(lib.items.len(), 3);
+    }
+
+    #[test]
+    fn prune_missing_in_folders_preserves_standalone_and_unscanned_items() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut lib = Library::load(dir.path().join("library.json")).expect("load");
+        lib.items = vec![
+            test_media("/media/movies/alive.mp4"),
+            test_media("/media/movies/deleted.mp4"),
+            test_media("/media/movies/sub/gone.mkv"),
+            test_media("/media/movies2/unrelated.mp4"),
+            test_media("/media/offline_drive/missing_folder.mp4"),
+            test_media("/downloads/manual.mp4"),
+        ];
+
+        let scanned = vec![PathBuf::from("/media/movies")];
+        let discovered = HashSet::from(["/media/movies/alive.mp4".to_owned()]);
+        let pruned = lib.prune_missing_in_folders(&scanned, &discovered);
+        let pruned_paths: HashSet<String> = pruned.into_iter().map(|m| m.path).collect();
+        assert_eq!(
+            pruned_paths,
+            HashSet::from([
+                "/media/movies/deleted.mp4".to_owned(),
+                "/media/movies/sub/gone.mkv".to_owned(),
+            ])
+        );
+
+        let remaining: Vec<&str> = lib.items.iter().map(|m| m.path.as_str()).collect();
+        assert_eq!(
+            remaining,
+            vec![
+                "/media/movies/alive.mp4",
+                "/media/movies2/unrelated.mp4",
+                "/media/offline_drive/missing_folder.mp4",
+                "/downloads/manual.mp4",
+            ]
+        );
+    }
+
+    #[test]
+    fn thumbnail_key_is_versioned_and_sensitive_to_path_and_mtime() {
+        let mut a = test_media("/media/a.mp4");
+        let b = test_media("/media/b.mp4");
+        let key_a = thumbnail_key(&a);
+        assert!(key_a.starts_with(THUMBNAIL_CACHE_PREFIX));
+        assert_ne!(key_a, thumbnail_key(&b));
+
+        a.modified += chrono::Duration::seconds(1);
+        assert_ne!(key_a, thumbnail_key(&a));
     }
 }

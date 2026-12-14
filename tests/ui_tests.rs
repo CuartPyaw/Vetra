@@ -8,6 +8,7 @@ use chrono::Utc;
 use vetra::{
     library::{Library, Media},
     player_bridge::{active_bridge, active_preview_bridge},
+    settings::AppSettings,
     state::{LaunchConfig, set_test_config},
 };
 use nsh_core::prelude::{point, px, size};
@@ -66,15 +67,15 @@ fn empty_library_sidebar_navigation_and_settings() {
     assert!(app.screen().matches("id:add-folder-btn").unwrap());
     assert!(app.screen().matches("id:open-video-btn").unwrap());
 
-    app.press("text:设置与快捷键").expect("navigate settings");
-    app.wait_for("text:键盘快捷键").expect("shortcuts panel");
+    app.press("text:设置").expect("navigate settings");
+    app.wait_for("text:媒体库位置").expect("basic tab library panel");
     app.wait(Duration::from_millis(250))
         .expect("settle sidebar pill glide and page enter animation");
     let settings_style = app
         .screen()
-        .view_style("text:键盘快捷键")
-        .expect("read settings heading style")
-        .expect("settings heading present");
+        .view_style("text:媒体库位置")
+        .expect("read settings panel style")
+        .expect("settings panel present");
     assert!(
         settings_style.effective_opacity > 0.98,
         "page enter animation should settle to full opacity, got {}",
@@ -84,10 +85,19 @@ fn empty_library_sidebar_navigation_and_settings() {
     assert!(!app.shows("跟随系统主题"));
     assert!(!app.shows("Tokyo Night"));
     assert!(!app.shows("Flexoki Light"));
-    assert!(app.shows("播放与隐私"));
+    assert!(app.shows("截图 / 帧捕获"));
+    assert!(!app.shows("键盘快捷键"));
+
+    app.press("id:settings-tab-shortcuts")
+        .expect("open shortcuts tab");
+    app.wait_for("text:键盘快捷键").expect("shortcuts panel");
     assert!(app.shows("退出全屏 / 返回视频库"));
     assert!(app.shows("space"));
     assert!(app.shows("esc"));
+
+    app.press("id:settings-tab-advanced")
+        .expect("open advanced tab");
+    app.wait_for("text:播放与隐私").expect("advanced panel");
 }
 
 #[test]
@@ -514,13 +524,13 @@ fn smooth_scroll_back_to_top_and_queue_reveal() {
     app.clear("id:search-video").expect("clear search");
 
     // 4. Settings page has back-to-top button and supports re-clicking active sidebar item.
-    //    After removing the Omarchy theme panel, settings is leaner (~670pt tall), so shrink
-    //    viewport height to ensure it overflows past the 240pt back-to-top threshold.
-    app.set_viewport(size(px(1240.0), px(380.0)))
+    //    The default 基础 tab is ~640pt tall, so shrink the viewport height to ensure it
+    //    overflows past the 240pt back-to-top threshold.
+    app.set_viewport(size(px(1240.0), px(340.0)))
         .expect("resize viewport for settings scroll");
-    app.press("text:设置与快捷键")
+    app.press("text:设置")
         .expect("navigate to settings");
-    app.wait_for("text:键盘快捷键").expect("settings loaded");
+    app.wait_for("text:媒体库位置").expect("settings loaded");
     assert!(
         !app.screen().matches("id:back-to-top").unwrap(),
         "back-to-top should be unmounted at top of settings"
@@ -538,7 +548,7 @@ fn smooth_scroll_back_to_top_and_queue_reveal() {
         .expect("scroll settings down again");
     app.wait_for("id:back-to-top")
         .expect("settings back-to-top shown again");
-    app.press("text:设置与快捷键")
+    app.press("text:设置")
         .expect("re-click active settings sidebar item");
     app.wait_for_gone("id:back-to-top", nsh_testing::WAIT)
         .expect("re-clicking active settings sidebar item scrolls back to top");
@@ -900,13 +910,13 @@ fn depth_page_transitions_keep_library_chrome_fixed_and_settle_cleanly() {
     );
 
     // Rapid cross-domain switches without intermediate settle waits.
-    app.press("text:设置与快捷键").expect("rapid -> settings");
-    app.press("text:正在播放").expect("rapid -> player");
+    app.press("text:设置").expect("rapid -> settings");
+    app.press("label:返回正在播放").expect("rapid -> player");
     app.press("text:视频库").expect("rapid -> library");
 
     app.wait_for("text:全部视频")
         .expect("final rapid destination library visible");
-    app.wait_for_gone("text:键盘快捷键", nsh_testing::WAIT)
+    app.wait_for_gone("text:媒体库位置", nsh_testing::WAIT)
         .expect("settings did not leak after rapid switch");
     app.wait_for_gone("label:播放队列", nsh_testing::WAIT)
         .expect("player did not leak after rapid switch");
@@ -1119,8 +1129,8 @@ fn identical_library_tabs_do_not_jitter_or_remount_video_covers() {
 
     // Returning from Settings domain also plays in-place card bounce cleanly.
     *card_bounce_starts.lock().unwrap() = 0;
-    app.press("text:设置与快捷键").expect("open settings");
-    app.wait_for("text:键盘快捷键").expect("settings shown");
+    app.press("text:设置").expect("open settings");
+    app.wait_for("text:媒体库位置").expect("settings shown");
     app.press("text:视频库").expect("return to library from settings");
     app.wait_for("text:01-seek-preview-demo")
         .expect("library cards restored from settings");
@@ -1506,5 +1516,249 @@ fn seek_bar_drag_and_release_does_not_flicker_or_bounce_back() {
     if let Some(bridge) = active_bridge() {
         bridge.shutdown();
     }
+    set_test_config(None);
+}
+
+const EMPTY_FOLDERS_CAPTION: &str = "尚未添加媒体库位置。点击「添加文件夹」开始管理你的视频目录。";
+
+fn empty_launch(dir: &std::path::Path) -> LaunchConfig {
+    LaunchConfig {
+        data_dir: dir.to_path_buf(),
+        initial_paths: Vec::new(),
+        silent: true,
+        enable_mpv: false,
+    }
+}
+
+/// Pumps frames until `path` exists and its contents contain `needle`.
+fn wait_for_file_contains(app: &mut Headless, path: &std::path::Path, needle: &str) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if fs::read_to_string(path).is_ok_and(|raw| raw.contains(needle)) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{} never contained {needle}; last content: {:?}",
+            path.display(),
+            fs::read_to_string(path).ok()
+        );
+        app.wait(Duration::from_millis(40)).expect("pump frame");
+    }
+}
+
+#[test]
+fn settings_four_sections_and_shortcuts_moved() {
+    let _guard = UI_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut app = start_headless(empty_launch(dir.path()));
+
+    app.wait_for("text:这里，还缺一部好片。")
+        .expect("empty library state");
+    app.press("text:设置").expect("navigate settings");
+
+    // 基础 (default): library locations + screenshot capture, no shortcuts.
+    app.wait_for("text:媒体库位置").expect("basic tab shown");
+    assert!(app.shows("截图 / 帧捕获"));
+    assert!(app.shows(EMPTY_FOLDERS_CAPTION));
+    assert!(app.screen().matches("id:settings-add-folder").unwrap());
+    assert!(app.screen().matches("id:settings-rescan-folders").unwrap());
+    assert!(app.screen().matches("id:settings-change-screenshot-dir").unwrap());
+    assert!(app.screen().matches("id:settings-reset-screenshot-dir").unwrap());
+    assert!(app.screen().matches("id:settings-screenshot-ask-toggle").unwrap());
+    assert!(!app.shows("键盘快捷键"));
+    assert!(!app.shows("应用主题"));
+    assert!(!app.shows("播放与隐私"));
+
+    // 外观
+    app.press("id:settings-tab-appearance")
+        .expect("open appearance tab");
+    app.wait_for("text:应用主题").expect("appearance panel");
+    assert!(app.screen().matches("id:settings-theme-system").unwrap());
+    assert!(app.screen().matches("id:settings-theme-dark").unwrap());
+    assert!(app.screen().matches("id:settings-theme-light").unwrap());
+    assert!(app.shows("跟随系统"));
+    assert!(app.shows("深色"));
+    assert!(app.shows("浅色"));
+    assert!(!app.shows("媒体库位置"));
+
+    // 快捷键: includes the new screenshot shortcut.
+    app.press("id:settings-tab-shortcuts")
+        .expect("open shortcuts tab");
+    app.wait_for("text:键盘快捷键").expect("shortcuts panel");
+    assert!(app.shows("视频截图"));
+    assert!(app.shows("退出全屏 / 返回视频库"));
+    assert!(!app.shows("应用主题"));
+
+    // 高级
+    app.press("id:settings-tab-advanced")
+        .expect("open advanced tab");
+    app.wait_for("text:播放与隐私").expect("advanced panel");
+    assert!(app.shows("维护与重置"));
+    assert!(app.screen().matches("id:settings-clear-thumbs").unwrap());
+    assert!(app.screen().matches("id:settings-reset-settings").unwrap());
+    assert!(!app.shows("键盘快捷键"));
+
+    // Back to 基础.
+    app.press("id:settings-tab-basic").expect("back to basic tab");
+    app.wait_for("text:媒体库位置").expect("basic tab again");
+
+    set_test_config(None);
+}
+
+#[test]
+fn settings_theme_switch_persists_and_adapts() {
+    let _guard = UI_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempfile::tempdir().expect("tempdir");
+    let settings_file = dir.path().join("settings.json");
+    let mut app = start_headless(empty_launch(dir.path()));
+
+    app.wait_for("text:这里，还缺一部好片。")
+        .expect("empty library state");
+    app.press("text:设置").expect("navigate settings");
+    app.wait_for("text:媒体库位置").expect("settings shown");
+    app.press("id:settings-tab-appearance")
+        .expect("open appearance tab");
+    app.wait_for("text:应用主题").expect("appearance panel");
+    assert!(app.shows("深黑 #050608 舞台"));
+    assert!(app.shows("冷白 #F8F9FB 舞台"));
+    assert!(app.shows("同步 Omarchy 深浅"));
+
+    app.press("id:settings-theme-light").expect("select light");
+    wait_for_file_contains(&mut app, &settings_file, r#""theme": "light""#);
+    app.wait(Duration::from_millis(200))
+        .expect("settle light theme");
+    assert!(
+        app.screen().matches("id:settings-theme-light").unwrap(),
+        "theme cards stay mounted after switching to light"
+    );
+    assert!(app.shows("应用主题"));
+
+    app.press("id:settings-theme-system").expect("select system");
+    wait_for_file_contains(&mut app, &settings_file, r#""theme": "system""#);
+
+    app.press("id:settings-theme-dark").expect("select dark");
+    wait_for_file_contains(&mut app, &settings_file, r#""theme": "dark""#);
+    assert!(app.shows("应用主题"));
+
+    set_test_config(None);
+}
+
+#[test]
+fn settings_screenshot_toggle_and_reset_defaults() {
+    let _guard = UI_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempfile::tempdir().expect("tempdir");
+    let settings_file = dir.path().join("settings.json");
+    let mut app = start_headless(empty_launch(dir.path()));
+
+    app.wait_for("text:这里，还缺一部好片。")
+        .expect("empty library state");
+    app.press("text:设置").expect("navigate settings");
+    app.wait_for("text:截图 / 帧捕获")
+        .expect("screenshot panel shown");
+    assert!(
+        app.shows("默认"),
+        "default screenshot directory shows the 默认 badge"
+    );
+
+    app.press("id:settings-screenshot-ask-toggle")
+        .expect("toggle ask-every-time on");
+    wait_for_file_contains(
+        &mut app,
+        &settings_file,
+        r#""screenshot_ask_every_time": true"#,
+    );
+
+    app.press("id:settings-tab-appearance")
+        .expect("open appearance tab");
+    app.wait_for("text:应用主题").expect("appearance panel");
+    app.press("id:settings-theme-light").expect("select light");
+    wait_for_file_contains(&mut app, &settings_file, r#""theme": "light""#);
+
+    app.press("id:settings-tab-advanced")
+        .expect("open advanced tab");
+    app.wait_for("text:维护与重置").expect("maintenance panel");
+    app.press("id:settings-reset-settings")
+        .expect("reset settings to defaults");
+    wait_for_file_contains(&mut app, &settings_file, r#""theme": "dark""#);
+    wait_for_file_contains(
+        &mut app,
+        &settings_file,
+        r#""screenshot_ask_every_time": false"#,
+    );
+
+    let reloaded = AppSettings::load(&settings_file).expect("reload settings");
+    assert!(reloaded.library_folders.is_empty());
+    assert!(!reloaded.screenshot_ask_every_time);
+    assert!(!reloaded.is_custom_screenshot_dir());
+
+    set_test_config(None);
+}
+
+#[test]
+fn settings_library_folders_startup_scan_and_remove() {
+    let _guard = UI_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempfile::tempdir().expect("data dir");
+    let media_dir = tempfile::tempdir().expect("media dir");
+
+    let folder_video = media_dir.path().join("folder-clip.mp4");
+    fs::write(&folder_video, b"folder video").expect("folder video");
+    let standalone = dir.path().join("standalone.mp4");
+    fs::write(&standalone, b"standalone video").expect("standalone video");
+    let standalone_str = standalone.to_string_lossy().into_owned();
+
+    let lib_path = dir.path().join("library.json");
+    let mut lib = Library::load(&lib_path).expect("load empty library");
+    lib.merge(vec![Media {
+        path: standalone_str.clone(),
+        title: "standalone".into(),
+        size: 16,
+        modified: Utc::now(),
+        position: 0.0,
+        duration: 0.0,
+        last_played: None,
+        favorite: false,
+    }]);
+    lib.save().expect("seed library.json");
+
+    let settings_file = dir.path().join("settings.json");
+    let mut settings = AppSettings::load(&settings_file).expect("load settings");
+    let (_canonical, added) = settings
+        .add_library_folder(media_dir.path())
+        .expect("add library folder");
+    assert!(added);
+    settings.save().expect("seed settings.json");
+
+    let mut app = start_headless(empty_launch(dir.path()));
+
+    // Startup auto-scan discovers the configured folder's video.
+    app.wait_for("text:2 个本地视频")
+        .expect("startup scan imported folder video");
+
+    app.press("text:设置").expect("navigate settings");
+    app.wait_for("text:媒体库位置").expect("basic tab shown");
+    assert!(
+        app.screen()
+            .matches("id:settings-remove-folder-0")
+            .unwrap(),
+        "configured folder row with remove button is listed"
+    );
+    assert!(!app.shows(EMPTY_FOLDERS_CAPTION));
+
+    app.press("id:settings-remove-folder-0")
+        .expect("remove library folder");
+    app.wait_for("text:1 个本地视频")
+        .expect("folder video removed from library");
+    app.wait_for(&format!("text:{EMPTY_FOLDERS_CAPTION}"))
+        .expect("empty folder list shown after removal");
+
+    let reloaded = Library::load(&lib_path).expect("reload library");
+    assert_eq!(reloaded.items.len(), 1);
+    assert_eq!(reloaded.items[0].path, standalone_str);
+    assert!(folder_video.exists(), "disk file must remain untouched");
+    assert!(standalone.exists(), "standalone file must remain untouched");
+    let reloaded_settings = AppSettings::load(&settings_file).expect("reload settings");
+    assert!(reloaded_settings.library_folders.is_empty());
+
     set_test_config(None);
 }

@@ -1,6 +1,6 @@
-//! Fixed Apple Dark Liquid Glass design tokens, optical specular shadows,
-//! ambient backdrop, and capsule/floating-island controls built on `nsh_core`
-//! and `nsh_base` with zero external theme polling.
+//! Dual-mode (Light / Dark) Apple Liquid Glass design tokens, optical specular
+//! shadows, ambient backdrop, and capsule/floating-island controls built on
+//! `nsh_core` and `nsh_base` with zero external theme polling.
 
 use std::{
     cell::{Cell, RefCell},
@@ -22,68 +22,72 @@ use nsh_core::{
 };
 use nsh_omarchy::{self as om, IconName, tokens};
 
-// ---- Fixed Apple Dark Liquid Glass Theme ----------------------------------
+// ---- Dual-Mode Monochrome Apple Liquid Glass Theme ------------------------
 
-/// Locks Vetra permanently to the fixed Apple Dark Liquid Glass palette and
-/// installs all semantic design tokens into NSH without watching any external
-/// Omarchy theme configuration.
+/// Installs Vetra's dual-mode (Light / Dark) monochrome Apple Liquid Glass
+/// palette and all semantic design tokens into NSH without watching any
+/// external Omarchy theme configuration. Defaults to `Appearance::Dark` on
+/// boot before the controller applies persisted theme settings.
 pub fn init_liquid_glass_theme() {
     set_color_scheme(Appearance::Dark);
 
     let mut t = BaseTheme::default();
-    let set_solid = |t: &mut BaseTheme, name: &str, hex: u32| {
-        let c: Hsla = rgb(hex).to_hsla();
-        t.set_color(name, AdaptiveColor::new(c, c));
+    let set_solid = |t: &mut BaseTheme, name: &str, light_hex: u32, dark_hex: u32| {
+        let light: Hsla = rgb(light_hex).to_hsla();
+        let dark: Hsla = rgb(dark_hex).to_hsla();
+        t.set_color(name, AdaptiveColor::new(light, dark));
     };
-    let set_alpha = |t: &mut BaseTheme, name: &str, hex_rgba: u32| {
-        let c: Hsla = rgba(hex_rgba).to_hsla();
-        t.set_color(name, AdaptiveColor::new(c, c));
+    let set_alpha = |t: &mut BaseTheme, name: &str, light_rgba: u32, dark_rgba: u32| {
+        let light: Hsla = rgba(light_rgba).to_hsla();
+        let dark: Hsla = rgba(dark_rgba).to_hsla();
+        t.set_color(name, AdaptiveColor::new(light, dark));
     };
 
-    // Pure deep-black stage (#050608) & neutral translucent smoked-glass surfaces.
-    set_solid(&mut t, "background", 0x050608);
-    set_alpha(&mut t, "surface", 0x1012_18c4);
-    set_alpha(&mut t, "card", 0x1012_18c4);
-    set_alpha(&mut t, "secondary", 0x1012_18c4);
-    set_alpha(&mut t, "popover", 0x0d0f_14f0);
-    set_alpha(&mut t, "inset", 0x0506_0899);
-    set_alpha(&mut t, "muted", 0x0506_0899);
-    set_alpha(&mut t, "sidebar", 0x0e10_15c8);
+    // Two monochrome stages only: cold white (#F8F9FB) / deep black (#050608)
+    // and crisp frosted white / smoked-glass translucent surfaces.
+    set_solid(&mut t, "background", 0xf8f9fb, 0x050608);
+    set_alpha(&mut t, "surface", 0xffff_ffd4, 0x1012_18c4);
+    set_alpha(&mut t, "card", 0xffff_ffd4, 0x1012_18c4);
+    set_alpha(&mut t, "secondary", 0xffff_ffd8, 0x1012_18c4);
+    set_alpha(&mut t, "popover", 0xffff_fff4, 0x0d0f_14f0);
+    set_alpha(&mut t, "inset", 0xeef1_f6b8, 0x0506_0899);
+    set_alpha(&mut t, "muted", 0xeef1_f6b8, 0x0506_0899);
+    set_alpha(&mut t, "sidebar", 0xffff_ffdc, 0x0e10_15c8);
 
-    // Crisp monochrome typography hierarchy.
-    set_solid(&mut t, "foreground", 0xdce4ee);
-    set_solid(&mut t, "card-foreground", 0xdce4ee);
-    set_solid(&mut t, "popover-foreground", 0xdce4ee);
-    set_solid(&mut t, "secondary-foreground", 0xdce4ee);
-    set_solid(&mut t, "sidebar-foreground", 0xdce4ee);
-    set_solid(&mut t, "bright", 0xf8f9fb);
-    set_solid(&mut t, "accent-foreground", 0xf8f9fb);
-    set_solid(&mut t, "text-secondary", 0x8b95a5);
-    set_solid(&mut t, "muted-foreground", 0x8b95a5);
+    // Crisp monochrome typography hierarchy (charcoal in light, off-white in dark).
+    set_solid(&mut t, "foreground", 0x181c24, 0xdce4ee);
+    set_solid(&mut t, "card-foreground", 0x181c24, 0xdce4ee);
+    set_solid(&mut t, "popover-foreground", 0x181c24, 0xdce4ee);
+    set_solid(&mut t, "secondary-foreground", 0x181c24, 0xdce4ee);
+    set_solid(&mut t, "sidebar-foreground", 0x181c24, 0xdce4ee);
+    set_solid(&mut t, "bright", 0x050608, 0xf8f9fb);
+    set_solid(&mut t, "accent-foreground", 0x050608, 0xf8f9fb);
+    set_solid(&mut t, "text-secondary", 0x5a6577, 0x8b95a5);
+    set_solid(&mut t, "muted-foreground", 0x5a6577, 0x8b95a5);
 
-    // Single accent spectrum: ice-blue (#7DD3FC) to cobalt-blue (#1D6FE8).
-    set_solid(&mut t, "omarchy-accent", 0x2e9bff);
-    set_solid(&mut t, "primary", 0x2e9bff);
-    set_solid(&mut t, "ring", 0x2e9bff);
-    set_solid(&mut t, "on-accent", 0xffffff);
-    set_solid(&mut t, "primary-foreground", 0xffffff);
-    set_alpha(&mut t, "selection", 0xffff_ff1e);
-    set_alpha(&mut t, "accent", 0xffff_ff1e);
-    set_alpha(&mut t, "border", 0xffff_ff20);
-    set_alpha(&mut t, "input", 0xffff_ff24);
+    // Single accent spectrum: ice-blue (#7DD3FC) to cobalt-blue (#1D6FE8 / #2E9BFF).
+    set_solid(&mut t, "omarchy-accent", 0x1d6fe8, 0x2e9bff);
+    set_solid(&mut t, "primary", 0x1d6fe8, 0x2e9bff);
+    set_solid(&mut t, "ring", 0x1d6fe8, 0x2e9bff);
+    set_solid(&mut t, "on-accent", 0xffffff, 0xffffff);
+    set_solid(&mut t, "primary-foreground", 0xffffff, 0xffffff);
+    set_alpha(&mut t, "selection", 0x1d6f_e81c, 0xffff_ff1e);
+    set_alpha(&mut t, "accent", 0x0506_0812, 0xffff_ff1e);
+    set_alpha(&mut t, "border", 0x0506_0818, 0xffff_ff20);
+    set_alpha(&mut t, "input", 0x0506_0822, 0xffff_ff24);
 
     // Restrained semantic status tones (avoiding neon/dopamine saturation).
-    set_solid(&mut t, "danger", 0xe05a68);
-    set_solid(&mut t, "destructive", 0xe05a68);
-    set_solid(&mut t, "warning", 0xd4a054);
-    set_solid(&mut t, "success", 0x52b890);
+    set_solid(&mut t, "danger", 0xc93b4b, 0xe05a68);
+    set_solid(&mut t, "destructive", 0xc93b4b, 0xe05a68);
+    set_solid(&mut t, "warning", 0xb47b24, 0xd4a054);
+    set_solid(&mut t, "success", 0x228661, 0x52b890);
 
     // Disciplined monochrome + ice-to-cobalt series (zero purple/rainbow).
-    set_solid(&mut t, "chart-1", 0x7dd3fc);
-    set_solid(&mut t, "chart-2", 0x2e9bff);
-    set_solid(&mut t, "chart-3", 0x1d6fe8);
-    set_solid(&mut t, "chart-4", 0x94a3b8);
-    set_solid(&mut t, "chart-5", 0x475569);
+    set_solid(&mut t, "chart-1", 0x1d6fe8, 0x7dd3fc);
+    set_solid(&mut t, "chart-2", 0x2e9bff, 0x2e9bff);
+    set_solid(&mut t, "chart-3", 0x0f4fb8, 0x1d6fe8);
+    set_solid(&mut t, "chart-4", 0x5a6577, 0x94a3b8);
+    set_solid(&mut t, "chart-5", 0x334155, 0x475569);
 
     // Body: Inter / SF Pro; numeric readouts: SF Mono / JetBrains Mono.
     t.set_font(FONT_SANS, "Inter, SF Pro Text, sans-serif");
@@ -103,51 +107,76 @@ pub const RADIUS_GLASS: f32 = 20.0;
 pub const RADIUS_FULL: f32 = 9999.0;
 
 pub fn glass_canvas() -> AdaptiveColor {
-    rgb(0x050608).into()
+    AdaptiveColor::rgb(0xf8f9fb, 0x050608)
 }
 
 pub fn glass_island_bg() -> AdaptiveColor {
-    rgba(0x0e10_15c8).into()
+    AdaptiveColor::new(rgba(0xffff_ffdc), rgba(0x0e10_15c8))
 }
 
 pub fn glass_card_bg() -> AdaptiveColor {
-    rgba(0x1012_18b4).into()
+    AdaptiveColor::new(rgba(0xffff_ffd4), rgba(0x1012_18b4))
 }
 
 pub fn glass_dock_bg() -> AdaptiveColor {
-    rgba(0x080a_0ee0).into()
+    AdaptiveColor::new(rgba(0xffff_ffe8), rgba(0x080a_0ee0))
 }
 
 pub fn glass_popover_bg() -> AdaptiveColor {
-    rgba(0x0d0f_14f0).into()
+    AdaptiveColor::new(rgba(0xffff_fff4), rgba(0x0d0f_14f0))
 }
 
 pub fn glass_inset_bg() -> AdaptiveColor {
-    rgba(0x0506_0899).into()
+    AdaptiveColor::new(rgba(0xeef1_f6b8), rgba(0x0506_0899))
 }
 
 pub fn glass_border() -> AdaptiveColor {
-    rgba(0xffff_ff22).into()
+    AdaptiveColor::new(rgba(0x0506_0818), rgba(0xffff_ff22))
 }
 
 pub fn glass_border_strong() -> AdaptiveColor {
-    rgba(0xffff_ff36).into()
+    AdaptiveColor::new(rgba(0x0506_082c), rgba(0xffff_ff36))
 }
 
 pub fn glass_hairline() -> AdaptiveColor {
-    rgba(0xffff_ff16).into()
+    AdaptiveColor::new(rgba(0x0506_0812), rgba(0xffff_ff16))
 }
 
 pub fn glass_accent() -> AdaptiveColor {
-    rgb(0x2e9bff).into()
+    AdaptiveColor::rgb(0x1d6fe8, 0x2e9bff)
 }
 
 pub fn glass_accent_bright() -> AdaptiveColor {
-    rgb(0x7dd3fc).into()
+    AdaptiveColor::rgb(0x2e9bff, 0x7dd3fc)
 }
 
 pub fn glass_accent_text() -> AdaptiveColor {
-    rgb(0xe8f7ff).into()
+    AdaptiveColor::rgb(0x0f4fb8, 0xe8f7ff)
+}
+
+/// Top-left specular rim highlight for Liquid Glass linear sheen overlays.
+pub fn glass_sheen_from() -> AdaptiveColor {
+    AdaptiveColor::new(rgba(0xffff_ff80), rgba(0xffff_ff16))
+}
+
+/// Mid-stop optical diffusion for Liquid Glass linear sheen overlays.
+pub fn glass_sheen_via() -> AdaptiveColor {
+    AdaptiveColor::new(rgba(0xffff_ff24), rgba(0xffff_ff05))
+}
+
+/// Subtle cool ice-to-cobalt bottom-right tint for Liquid Glass sheen overlays.
+pub fn glass_sheen_to() -> AdaptiveColor {
+    AdaptiveColor::new(rgba(0x1d6f_e80c), rgba(0x0a84_ff0c))
+}
+
+/// Subtle frosted surface fill for icon wells, keycaps, and secondary pills.
+pub fn glass_subtle_bg() -> AdaptiveColor {
+    AdaptiveColor::new(rgba(0x0506_080a), rgba(0xffff_ff0e))
+}
+
+/// Ice-to-cobalt border highlight for hovered, focused, or selected glass surfaces.
+pub fn glass_focus_border() -> AdaptiveColor {
+    AdaptiveColor::new(rgba(0x1d6f_e878), rgba(0x7dd3_fc58))
 }
 
 /// Monochrome control button foreground: white in dark mode, black in light mode.
@@ -179,15 +208,16 @@ pub fn control_active_border() -> AdaptiveColor {
 /// Soft dark optical halo behind text layered over dynamic video/motion backdrops.
 pub fn text_halo() -> [TextShadow; 1] {
     [TextShadow {
-        color: rgba(0x0506_08cc).into(),
+        color: rgba(0x0506_0899).into(),
         offset_x: px(0.0),
         offset_y: px(1.0),
         radius: px(6.0),
     }]
 }
 
-/// Subtle single-focus ice-to-cobalt optical sheen on the deep black `#050608`
-/// stage (pure GSK radial gradients, zero purple, zero offscreen blur).
+/// Subtle single-focus ice-to-cobalt optical sheen on both the cold white
+/// `#F8F9FB` and deep black `#050608` stages (pure GSK radial gradients, zero
+/// purple, zero offscreen blur).
 pub fn ambient_backdrop() -> View {
     view()
         .absolute()
@@ -203,9 +233,9 @@ pub fn ambient_backdrop() -> View {
                 .h(px(560.0))
                 .rounded(px(RADIUS_FULL))
                 .bg_radial()
-                .gradient_from(rgba(0x5ac8_fa14))
-                .gradient_via(rgba(0x1d6f_e808))
-                .gradient_to(rgba(0x0506_0800)),
+                .gradient_from(AdaptiveColor::new(rgba(0x2e9b_ff16), rgba(0x5ac8_fa14)))
+                .gradient_via(AdaptiveColor::new(rgba(0x7dd3_fc0d), rgba(0x1d6f_e808)))
+                .gradient_to(AdaptiveColor::new(rgba(0xf8f9_fb00), rgba(0x0506_0800))),
         )
 }
 
@@ -218,12 +248,13 @@ pub fn glass_panel(title: impl Into<SharedString>) -> View {
         .rounded(px(RADIUS_XL))
         .bg(glass_card_bg())
         .bg_linear(deg(155.0))
-        .gradient_from(rgba(0xffff_ff14))
-        .gradient_via(rgba(0xffff_ff05))
-        .gradient_to(rgba(0x0a84_ff0a))
+        .gradient_from(glass_sheen_from())
+        .gradient_via(glass_sheen_via())
+        .gradient_to(glass_sheen_to())
         .border(px(tokens::BORDER))
         .border_color(glass_border())
         .shadow(glass_card_shadow())
+        .dark(|s| s.shadow(dark_glass_card_shadow()))
         .child(
             text(title.into())
                 .pb(px(tokens::SPACE_1))
@@ -231,6 +262,100 @@ pub fn glass_panel(title: impl Into<SharedString>) -> View {
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(tokens::bright),
         )
+}
+
+/// Crisp Liquid Glass segmented tab pill with smooth ice-to-cobalt active
+/// highlight, strong rim border, and spring press feel.
+pub fn settings_tab_button(
+    label: impl Into<SharedString>,
+    test_id: &'static str,
+    active: impl Fn() -> bool + 'static,
+    on_press: impl Fn() + 'static,
+) -> impl IntoElement {
+    let label: SharedString = label.into();
+    let active = computed(active);
+
+    nsh_base::button()
+        .test_id(test_id)
+        .selected(move || active.get())
+        .accessibility_label(Some(label.clone()))
+        .on_press(on_press)
+        .flex_row()
+        .flex_shrink_0()
+        .items_center()
+        .justify_center()
+        .h(px(tokens::CONTROL_MD + 2.0))
+        .px(px(tokens::SPACE_3 + 2.0))
+        .rounded(px(RADIUS_FULL))
+        .border(px(tokens::BORDER))
+        .border_color(AdaptiveColor::TRANSPARENT)
+        .bg(AdaptiveColor::TRANSPARENT)
+        .text_size(px(tokens::TEXT_MD))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(tokens::secondary)
+        .cursor_pointer()
+        .transition()
+        .style_with(move |s| apply_spring_ease(s, spring_snappy()))
+        .hover(|s| {
+            s.bg(control_hover_bg())
+                .border_color(glass_border())
+                .text_color(tokens::bright)
+        })
+        .active(|s| s.bg(control_pressed_bg()).scale(0.96))
+        .focus_visible(|s| {
+            s.outline(px(tokens::FOCUS_BORDER))
+                .outline_color(glass_accent())
+                .border_color(glass_focus_border())
+        })
+        .selected_style(|s| {
+            s.bg(AdaptiveColor::new(rgba(0x1d6f_e81c), rgba(0x2e9b_ff24)))
+                .border_color(glass_focus_border())
+                .text_color(glass_accent_text())
+                .shadow(glass_pill_shadow())
+                .dark(|d| d.shadow(dark_glass_pill_shadow()))
+        })
+        .child(text(label).number_of_lines(1))
+}
+
+/// Clean horizontal settings row with title and optional caption on the left,
+/// control slot on the right, and a subtle top hairline divider.
+pub fn settings_row(
+    title: impl Into<SharedString>,
+    description: impl Into<SharedString>,
+    trailing: impl IntoElement,
+) -> View {
+    let title: SharedString = title.into();
+    let description: SharedString = description.into();
+
+    let mut left = view()
+        .flex_1()
+        .min_w(px(0.0))
+        .gap(px(2.0))
+        .child(
+            text(title)
+                .text_size(px(tokens::TEXT_MD))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(tokens::bright),
+        );
+
+    if !description.is_empty() {
+        left = left.child(
+            text(description)
+                .text_size(px(tokens::TEXT_SM))
+                .text_color(tokens::secondary),
+        );
+    }
+
+    view()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(tokens::SPACE_4))
+        .py(px(tokens::SPACE_2 + 2.0))
+        .border_t(px(tokens::BORDER))
+        .border_color(glass_hairline())
+        .child(left)
+        .child(view().flex_shrink_0().items_end().child(trailing))
 }
 
 // ---- Expressive Motion Tokens & Specs -------------------------------------
@@ -918,11 +1043,12 @@ fn smooth_scroll_with_back_to_top_inner(
                         .rounded(px(RADIUS_FULL))
                         .bg(glass_popover_bg())
                         .bg_linear(deg(155.0))
-                        .gradient_from(rgba(0xffff_ff18))
-                        .gradient_to(rgba(0xffff_ff04))
+                        .gradient_from(glass_sheen_from())
+                        .gradient_to(glass_sheen_to())
                         .border(px(tokens::BORDER))
                         .border_color(glass_border_strong())
                         .shadow(popover_shadow())
+                        .dark(|s| s.shadow(dark_popover_shadow()))
                         .items_center()
                         .justify_center()
                         .text_color(control_fg())
@@ -1069,7 +1195,32 @@ pub fn horizontal_reveal<E: IntoElement + 'static>(
 /// Strict two-layer Vetra optical shadow:
 /// 1) neutral dark ambient shadow
 /// 2) very faint cool ice-to-cobalt transmitted shadow (no neon outer glow).
+///
+/// Tuned for airy clarity on the Light `#F8F9FB` stage while remaining grounded
+/// in Dark mode; components in this module layer `.dark(|s| s.shadow(...))` for
+/// deeper dark-stage ambient elevation.
 pub fn glass_island_shadow() -> [BoxShadow; 2] {
+    [
+        BoxShadow {
+            offset_x: px(0.0),
+            offset_y: px(14.0),
+            blur: px(34.0),
+            spread: px(-6.0),
+            color: rgba(0x0000_0028).into(),
+            inset: false,
+        },
+        BoxShadow {
+            offset_x: px(0.0),
+            offset_y: px(4.0),
+            blur: px(18.0),
+            spread: px(-4.0),
+            color: rgba(0x1d6f_e814).into(),
+            inset: false,
+        },
+    ]
+}
+
+fn dark_glass_island_shadow() -> [BoxShadow; 2] {
     [
         BoxShadow {
             offset_x: px(0.0),
@@ -1097,6 +1248,27 @@ pub fn glass_card_shadow() -> [BoxShadow; 2] {
             offset_y: px(6.0),
             blur: px(18.0),
             spread: px(-4.0),
+            color: rgba(0x0000_001c).into(),
+            inset: false,
+        },
+        BoxShadow {
+            offset_x: px(0.0),
+            offset_y: px(2.0),
+            blur: px(12.0),
+            spread: px(-3.0),
+            color: rgba(0x1d6f_e80e).into(),
+            inset: false,
+        },
+    ]
+}
+
+fn dark_glass_card_shadow() -> [BoxShadow; 2] {
+    [
+        BoxShadow {
+            offset_x: px(0.0),
+            offset_y: px(6.0),
+            blur: px(18.0),
+            spread: px(-4.0),
             color: rgba(0x0000_0052).into(),
             inset: false,
         },
@@ -1118,7 +1290,7 @@ pub fn card_hover_shadow() -> [BoxShadow; 2] {
             offset_y: px(12.0),
             blur: px(28.0),
             spread: px(-4.0),
-            color: rgba(0x0000_006c).into(),
+            color: rgba(0x0000_002a).into(),
             inset: false,
         },
         BoxShadow {
@@ -1126,13 +1298,34 @@ pub fn card_hover_shadow() -> [BoxShadow; 2] {
             offset_y: px(4.0),
             blur: px(16.0),
             spread: px(-3.0),
-            color: rgba(0x5ac8_fa18).into(),
+            color: rgba(0x2e9b_ff18).into(),
             inset: false,
         },
     ]
 }
 
 pub fn glass_pill_shadow() -> [BoxShadow; 2] {
+    [
+        BoxShadow {
+            offset_x: px(0.0),
+            offset_y: px(2.0),
+            blur: px(8.0),
+            spread: px(-2.0),
+            color: rgba(0x0000_0016).into(),
+            inset: false,
+        },
+        BoxShadow {
+            offset_x: px(0.0),
+            offset_y: px(1.0),
+            blur: px(6.0),
+            spread: px(-1.0),
+            color: rgba(0x2e9b_ff0d).into(),
+            inset: false,
+        },
+    ]
+}
+
+fn dark_glass_pill_shadow() -> [BoxShadow; 2] {
     [
         BoxShadow {
             offset_x: px(0.0),
@@ -1160,6 +1353,27 @@ pub fn glass_primary_pill_shadow() -> [BoxShadow; 2] {
             offset_y: px(4.0),
             blur: px(14.0),
             spread: px(-3.0),
+            color: rgba(0x0000_0022).into(),
+            inset: false,
+        },
+        BoxShadow {
+            offset_x: px(0.0),
+            offset_y: px(2.0),
+            blur: px(12.0),
+            spread: px(-2.0),
+            color: rgba(0x1d6f_e81c).into(),
+            inset: false,
+        },
+    ]
+}
+
+fn dark_glass_primary_pill_shadow() -> [BoxShadow; 2] {
+    [
+        BoxShadow {
+            offset_x: px(0.0),
+            offset_y: px(4.0),
+            blur: px(14.0),
+            spread: px(-3.0),
             color: rgba(0x0000_0054).into(),
             inset: false,
         },
@@ -1181,7 +1395,7 @@ pub fn glass_dock_shadow() -> [BoxShadow; 2] {
             offset_y: px(-4.0),
             blur: px(16.0),
             spread: px(-4.0),
-            color: rgba(0x0000_0048).into(),
+            color: rgba(0x0000_001c).into(),
             inset: false,
         },
         BoxShadow {
@@ -1189,13 +1403,34 @@ pub fn glass_dock_shadow() -> [BoxShadow; 2] {
             offset_y: px(-1.0),
             blur: px(10.0),
             spread: px(-2.0),
-            color: rgba(0x38bd_f80c).into(),
+            color: rgba(0x1d6f_e80c).into(),
             inset: false,
         },
     ]
 }
 
 pub fn floating_shadow() -> [BoxShadow; 2] {
+    [
+        BoxShadow {
+            offset_x: px(0.0),
+            offset_y: px(12.0),
+            blur: px(30.0),
+            spread: px(-5.0),
+            color: rgba(0x0000_0028).into(),
+            inset: false,
+        },
+        BoxShadow {
+            offset_x: px(0.0),
+            offset_y: px(3.0),
+            blur: px(14.0),
+            spread: px(-3.0),
+            color: rgba(0x1d6f_e812).into(),
+            inset: false,
+        },
+    ]
+}
+
+fn dark_floating_shadow() -> [BoxShadow; 2] {
     [
         BoxShadow {
             offset_x: px(0.0),
@@ -1223,6 +1458,27 @@ pub fn popover_shadow() -> [BoxShadow; 2] {
             offset_y: px(16.0),
             blur: px(36.0),
             spread: px(-6.0),
+            color: rgba(0x0000_0030).into(),
+            inset: false,
+        },
+        BoxShadow {
+            offset_x: px(0.0),
+            offset_y: px(4.0),
+            blur: px(18.0),
+            spread: px(-4.0),
+            color: rgba(0x1d6f_e814).into(),
+            inset: false,
+        },
+    ]
+}
+
+fn dark_popover_shadow() -> [BoxShadow; 2] {
+    [
+        BoxShadow {
+            offset_x: px(0.0),
+            offset_y: px(16.0),
+            blur: px(36.0),
+            spread: px(-6.0),
             color: rgba(0x0000_0082).into(),
             inset: false,
         },
@@ -1238,7 +1494,7 @@ pub fn popover_shadow() -> [BoxShadow; 2] {
 }
 
 /// Rhythmic ruler tick strip for the seek timeline: every 5th tick is taller
-/// and brighter, with both ends fading gently into the `#050608` stage.
+/// and brighter, with both ends fading gently into the stage in both themes.
 pub fn seek_ruler_ticks(count: usize) -> View {
     let total = count.max(2);
     view()
@@ -1257,9 +1513,9 @@ pub fn seek_ruler_ticks(count: usize) -> View {
             let alpha = if major { 0.48 * edge } else { 0.20 * edge };
             let a_byte = (alpha.clamp(0.0, 1.0) * 255.0).round() as u32;
             let tint = if major {
-                rgba(0xe8f7_ff00 | a_byte)
+                AdaptiveColor::new(rgba(0x1d6f_e800 | a_byte), rgba(0xe8f7_ff00 | a_byte))
             } else {
-                rgba(0xffff_ff00 | a_byte)
+                AdaptiveColor::new(rgba(0x0506_0800 | a_byte), rgba(0xffff_ff00 | a_byte))
             };
             view()
                 .w(px(1.0))
@@ -1338,8 +1594,8 @@ pub fn action_button(
         .style_with(move |s| apply_spring_ease(s, spring_snappy()))
         .focus_visible(|s| {
             s.outline(px(tokens::FOCUS_BORDER))
-                .outline_color(glass_accent_bright())
-                .border_color(glass_accent_bright())
+                .outline_color(glass_accent())
+                .border_color(glass_focus_border())
         })
         .disabled_style(|s| {
             s.opacity(0.42)
@@ -1353,11 +1609,12 @@ pub fn action_button(
             .font_weight(FontWeight::MEDIUM)
             .bg(control_active_bg())
             .bg_linear(deg(155.0))
-            .gradient_from(rgba(0xffff_ff22))
-            .gradient_to(rgba(0xffff_ff08))
+            .gradient_from(AdaptiveColor::new(rgba(0xffff_ff90), rgba(0xffff_ff22)))
+            .gradient_to(AdaptiveColor::new(rgba(0x1d6f_e814), rgba(0xffff_ff08)))
             .border_color(control_active_border())
             .text_color(control_fg())
             .shadow(glass_primary_pill_shadow())
+            .dark(|s| s.shadow(dark_glass_primary_pill_shadow()))
             .hover(|s| {
                 s.bg(control_pressed_bg())
                     .border_color(control_active_border())
@@ -1365,13 +1622,14 @@ pub fn action_button(
             })
             .active(|s| s.opacity(0.88).scale(0.95)),
         ActionButtonVariant::Secondary => btn
-            .bg(rgba(0xffff_ff0d))
+            .bg(glass_subtle_bg())
             .bg_linear(deg(155.0))
-            .gradient_from(rgba(0xffff_ff18))
-            .gradient_to(rgba(0xffff_ff04))
+            .gradient_from(AdaptiveColor::new(rgba(0xffff_ff78), rgba(0xffff_ff18)))
+            .gradient_to(AdaptiveColor::new(rgba(0x0506_0806), rgba(0xffff_ff04)))
             .border_color(glass_border())
             .text_color(control_fg())
             .shadow(glass_pill_shadow())
+            .dark(|s| s.shadow(dark_glass_pill_shadow()))
             .hover(|s| {
                 s.bg(control_hover_bg())
                     .border_color(glass_border_strong())
@@ -1472,17 +1730,21 @@ pub fn search_input(
         .rounded(px(RADIUS_FULL))
         .border(px(tokens::BORDER))
         .border_color(glass_border())
-        .bg(rgba(0x0a0c_10b4))
+        .bg(AdaptiveColor::new(rgba(0xffff_ffd4), rgba(0x0a0c_10b4)))
         .bg_linear(deg(180.0))
-        .gradient_from(rgba(0xffff_ff0c))
-        .gradient_to(rgba(0xffff_ff02))
+        .gradient_from(AdaptiveColor::new(rgba(0xffff_ff70), rgba(0xffff_ff0c)))
+        .gradient_to(AdaptiveColor::new(rgba(0xeef1_f628), rgba(0xffff_ff02)))
         .shadow(glass_pill_shadow())
+        .dark(|s| s.shadow(dark_glass_pill_shadow()))
         .transition_colors()
         .style_with(move |s| apply_spring_ease(s, spring_snappy()))
-        .hover(|s| s.bg(rgba(0x1215_1cc8)).border_color(glass_border_strong()))
+        .hover(|s| {
+            s.bg(AdaptiveColor::new(rgba(0xffff_ffec), rgba(0x1215_1cc8)))
+                .border_color(glass_border_strong())
+        })
         .focus_within(|s| {
-            s.bg(rgba(0x1418_22dc))
-                .border_color(rgba(0x5ac8_fa99))
+            s.bg(AdaptiveColor::new(rgba(0xffff_ffff), rgba(0x1418_22dc)))
+                .border_color(glass_focus_border())
         })
         .child(
             view()
@@ -1573,10 +1835,11 @@ pub fn sidebar(
             s.left(px(tokens::SPACE_2))
                 .right(px(tokens::SPACE_2))
                 .rounded(px(RADIUS_FULL))
-                .bg(rgba(0xffff_ff1e))
+                .bg(AdaptiveColor::new(rgba(0x1d6f_e814), rgba(0xffff_ff1e)))
                 .border(px(tokens::BORDER))
-                .border_color(rgba(0xffff_ff26))
+                .border_color(AdaptiveColor::new(rgba(0x1d6f_e830), rgba(0xffff_ff26)))
                 .shadow(glass_pill_shadow())
+                .dark(|d| d.shadow(dark_glass_pill_shadow()))
         })
         .children(sections);
 
@@ -1600,10 +1863,11 @@ pub fn sidebar(
                 .border_color(glass_border())
                 .bg(glass_island_bg())
                 .bg_linear(deg(155.0))
-                .gradient_from(rgba(0xffff_ff18))
-                .gradient_via(rgba(0xffff_ff06))
-                .gradient_to(rgba(0x0a84_ff0e))
+                .gradient_from(glass_sheen_from())
+                .gradient_via(glass_sheen_via())
+                .gradient_to(glass_sheen_to())
                 .shadow(glass_island_shadow())
+                .dark(|s| s.shadow(dark_glass_island_shadow()))
                 .child(header)
                 .child(smooth_scroll().flex_1().min_h(px(0.0)).child(list))
                 .child(footer),
@@ -1678,12 +1942,18 @@ pub fn sidebar_item(
         .text_color(tokens::foreground)
         .transition()
         .style_with(move |s| apply_spring_ease(s, spring_snappy()))
-        .hover(|s| s.bg(rgba(0xffff_ff10)).text_color(tokens::bright))
-        .active(|s| s.bg(rgba(0xffff_ff1c)).scale(0.97))
+        .hover(|s| {
+            s.bg(AdaptiveColor::new(rgba(0x0506_080b), rgba(0xffff_ff10)))
+                .text_color(tokens::bright)
+        })
+        .active(|s| {
+            s.bg(AdaptiveColor::new(rgba(0x0506_0816), rgba(0xffff_ff1c)))
+                .scale(0.97)
+        })
         .focus_visible(|s| {
-            s.bg(rgba(0xffff_ff14))
+            s.bg(AdaptiveColor::new(rgba(0x0506_080e), rgba(0xffff_ff14)))
                 .outline(px(tokens::FOCUS_BORDER))
-                .outline_color(glass_accent_bright())
+                .outline_color(glass_accent())
         })
         .selected_style(|s| s.text_color(tokens::bright))
         .disabled_style(|s| {
@@ -1697,7 +1967,7 @@ pub fn sidebar_item(
                     if disabled.get() {
                         tokens::disabled()
                     } else if selected.get() {
-                        glass_accent_bright()
+                        AdaptiveColor::rgb(0x1d6fe8, 0x7dd3fc)
                     } else {
                         tokens::secondary()
                     }
@@ -1741,7 +2011,7 @@ pub fn slider() -> nsh_base::SliderElement {
         .indicator_style(|s| {
             s.h(px(SLIDER_RAIL))
                 .rounded(px(RADIUS_FULL))
-                .bg(rgba(0xffff_ff1e))
+                .bg(AdaptiveColor::new(rgba(0x0506_081e), rgba(0xffff_ff1e)))
         })
         .range_class(SLIDER_RANGE_CLASS)
         .range_style(|s| {
@@ -1838,19 +2108,23 @@ pub fn select<M>(
         .rounded(px(RADIUS_FULL))
         .border_1()
         .border_color(glass_border())
-        .bg(rgba(0xffff_ff0e))
+        .bg(AdaptiveColor::new(rgba(0xffff_ffd8), rgba(0xffff_ff0e)))
         .shadow(glass_pill_shadow())
+        .dark(|s| s.shadow(dark_glass_pill_shadow()))
         .text_size(px(tokens::TEXT_SM))
         .cursor_pointer()
         .transition()
         .style_with(move |s| apply_spring_ease(s, spring_snappy()))
         .hover(|s| {
-            s.bg(rgba(0xffff_ff1a))
+            s.bg(AdaptiveColor::new(rgba(0xffff_fff2), rgba(0xffff_ff1a)))
                 .border_color(glass_border_strong())
         })
-        .active(|s| s.bg(rgba(0xffff_ff26)).scale(0.96))
-        .focus_visible(|s| s.border_color(glass_accent_bright()))
-        .expanded(|s| s.border_color(glass_accent_bright()))
+        .active(|s| {
+            s.bg(AdaptiveColor::new(rgba(0xeef1_f6f0), rgba(0xffff_ff26)))
+                .scale(0.96)
+        })
+        .focus_visible(|s| s.border_color(glass_accent()))
+        .expanded(|s| s.border_color(glass_accent()))
         .child(
             view()
                 .flex_1()
@@ -1902,10 +2176,11 @@ pub fn select<M>(
                 .border_color(glass_border_strong())
                 .bg(glass_popover_bg())
                 .bg_linear(deg(160.0))
-                .gradient_from(rgba(0xffff_ff16))
-                .gradient_to(rgba(0x0a84_ff0a))
+                .gradient_from(glass_sheen_from())
+                .gradient_to(glass_sheen_to())
                 .text_color(tokens::foreground)
                 .shadow(popover_shadow())
+                .dark(|d| d.shadow(dark_popover_shadow()))
                 .transition_all()
                 .duration(motion_duration(220.0))
                 .ease_bezier(0.34, 1.56, 0.64, 1.0)
@@ -2003,7 +2278,7 @@ pub fn shortcut(keys: impl Into<SharedString>) -> View {
                 .rounded(px(RADIUS_SM))
                 .border_1()
                 .border_color(glass_border())
-                .bg(rgba(0xffff_ff0e))
+                .bg(glass_subtle_bg())
                 .role(AccessibilityRole::KeyboardKey)
                 .child(
                     text(key)
@@ -2248,10 +2523,11 @@ fn notice_view(store: ToasterStore, item: ReadSignal<ShownToast>) -> impl IntoEl
         .border_color(glass_border_strong())
         .bg(glass_popover_bg())
         .bg_linear(deg(155.0))
-        .gradient_from(rgba(0xffff_ff18))
-        .gradient_to(rgba(0x0a84_ff0c))
+        .gradient_from(glass_sheen_from())
+        .gradient_to(glass_sheen_to())
         .text_color(tokens::foreground)
         .shadow(floating_shadow())
+        .dark(|s| s.shadow(dark_floating_shadow()))
         .transition_all()
         .style_with(|s| apply_spring_ease(s, spring_snappy()))
         .starting_class("opacity-0 translate-y-2")
@@ -2394,13 +2670,19 @@ mod tests {
     fn glass_shadows_are_strictly_two_layers_neutral_plus_faint_cool() {
         for layers in [
             glass_island_shadow(),
+            dark_glass_island_shadow(),
             glass_card_shadow(),
+            dark_glass_card_shadow(),
             card_hover_shadow(),
             glass_pill_shadow(),
+            dark_glass_pill_shadow(),
             glass_primary_pill_shadow(),
+            dark_glass_primary_pill_shadow(),
             glass_dock_shadow(),
             floating_shadow(),
+            dark_floating_shadow(),
             popover_shadow(),
+            dark_popover_shadow(),
         ] {
             assert_eq!(layers.len(), 2);
             assert!(!layers[0].inset && !layers[1].inset);
@@ -2411,6 +2693,42 @@ mod tests {
             let (r, _g, b, a) = ((c >> 24) & 0xff, (c >> 16) & 0xff, (c >> 8) & 0xff, c & 0xff);
             assert!(b > r, "transmitted shadow should be cool-tinted");
             assert!(a <= 0x20, "cool transmitted shadow must stay faint, got alpha={a:#x}");
+        }
+    }
+
+    #[test]
+    fn dual_mode_liquid_glass_tokens_adapt_for_light_and_dark_stages() {
+        assert_eq!(glass_canvas().light, rgb(0xf8f9fb).to_hsla());
+        assert_eq!(glass_canvas().dark, rgb(0x050608).to_hsla());
+        assert_eq!(glass_accent().light, rgb(0x1d6fe8).to_hsla());
+        assert_eq!(glass_accent().dark, rgb(0x2e9bff).to_hsla());
+        assert_eq!(glass_accent_bright().light, rgb(0x2e9bff).to_hsla());
+        assert_eq!(glass_accent_bright().dark, rgb(0x7dd3fc).to_hsla());
+        assert_eq!(glass_accent_text().light, rgb(0x0f4fb8).to_hsla());
+        assert_eq!(glass_accent_text().dark, rgb(0xe8f7ff).to_hsla());
+
+        for surface in [
+            glass_island_bg(),
+            glass_card_bg(),
+            glass_dock_bg(),
+            glass_popover_bg(),
+            glass_inset_bg(),
+        ] {
+            assert!(surface.light.l > 0.9, "light glass surface should be luminous white");
+            assert!(surface.dark.l < 0.15, "dark glass surface should be smoked deep dark");
+        }
+        for border in [glass_border(), glass_border_strong(), glass_hairline()] {
+            assert!(border.light.l < 0.1, "light glass border should be dark-tinted");
+            assert!(border.dark.l > 0.9, "dark glass border should be light-tinted");
+        }
+        for helper in [
+            glass_sheen_from(),
+            glass_sheen_via(),
+            glass_sheen_to(),
+            glass_subtle_bg(),
+            glass_focus_border(),
+        ] {
+            assert_ne!(helper.light, helper.dark, "optical helper must adapt across Light and Dark");
         }
     }
 

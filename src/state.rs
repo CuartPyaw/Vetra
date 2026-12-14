@@ -6,7 +6,7 @@ use std::{
     collections::{HashMap, HashSet, VecDeque},
     fs,
     io::Cursor,
-    path::PathBuf,
+    path::{Path, PathBuf},
     rc::Rc,
     sync::{Arc, Condvar, Mutex, OnceLock},
     time::{Duration, Instant, SystemTime},
@@ -23,13 +23,15 @@ use nsh_core::{
 };
 use crate::{
     library::{
-        Library, Media, SUBTITLE_EXTENSIONS, VIDEO_EXTENSIONS, clock, create_private_dir,
-        default_data_dir, discover, is_subtitle, migrate_legacy_data_dir, thumbnail_key,
+        Library, Media, SUBTITLE_EXTENSIONS, THUMBNAIL_CACHE_PREFIX, VIDEO_EXTENSIONS, clock,
+        create_private_dir, default_data_dir, discover, is_subtitle, migrate_legacy_data_dir,
+        thumbnail_key,
     },
     mpv::{CancelToken, DecodeError, Decoder, PreviewFrame, SharedFrame, State as MpvState},
     player_bridge::{
         PlayerBridge, PreviewSurfaceBridge, set_active_bridge, set_active_preview_bridge,
     },
+    settings::{AppSettings, AppTheme, next_screenshot_path},
     ui::{self, Toast},
 };
 
@@ -379,12 +381,16 @@ pub struct VetraController {
     pub preview_y: Signal<f32>,
     pub preview_second: Signal<u32>,
     pub seek_bounds: Signal<Bounds<Points>>,
+    pub settings: Signal<AppSettings>,
+    pub settings_tab: Signal<SharedString>,
 
     pub startup_error: Option<String>,
     pub data_dir: PathBuf,
     enable_mpv: bool,
 
     library: Rc<RefCell<Library>>,
+    settings_store: Rc<RefCell<AppSettings>>,
+    theme_watch_task: Rc<RefCell<Option<Spawned<()>>>>,
     bridge: PlayerBridge,
     preview_bridge: PreviewSurfaceBridge,
     decoder: Option<Arc<Decoder>>,
@@ -436,6 +442,14 @@ impl VetraController {
 
         let initial_items = lib.items.clone();
         let initial_vol = lib.volume;
+        let settings_file = cfg.data_dir.join("settings.json");
+        let (initial_settings, settings_error) = match AppSettings::load(&settings_file) {
+            Ok(settings) => (settings, None),
+            Err(err) => (AppSettings::default(), Some(err)),
+        };
+        let initial_theme = initial_settings.theme;
+        let has_library_folders = !initial_settings.library_folders.is_empty();
+
         let bridge = PlayerBridge::new(cfg.silent, initial_vol, cfg.enable_mpv);
         set_active_bridge(Some(bridge.clone()));
         let preview_bridge = PreviewSurfaceBridge::new();
@@ -471,10 +485,14 @@ impl VetraController {
             preview_y: signal(0.0),
             preview_second: signal(0),
             seek_bounds: signal(Bounds::default()),
+            settings: signal(initial_settings.clone()),
+            settings_tab: signal(SharedString::from("基础")),
             startup_error: startup_error.clone(),
             data_dir: cfg.data_dir.clone(),
             enable_mpv: cfg.enable_mpv,
             library: Rc::new(RefCell::new(lib)),
+            settings_store: Rc::new(RefCell::new(initial_settings)),
+            theme_watch_task: Rc::new(RefCell::new(None)),
             bridge,
             preview_bridge,
             decoder,
@@ -492,23 +510,32 @@ impl VetraController {
             eprintln!("{err}");
             ui::toast(Toast::new("媒体库读取失败").description(err).error());
         }
+        if let Some(err) = settings_error {
+            eprintln!("{err}");
+            ui::toast(Toast::new("设置读取失败").description(err).warning());
+        }
 
+        ctrl.apply_theme_mode(initial_theme);
         ctrl.preload_cached_thumbnails();
         ctrl.start_pump();
 
         if !cfg.initial_paths.is_empty() {
             ctrl.import_paths(cfg.initial_paths, true);
+        } else if has_library_folders {
+            ctrl.rescan_library_folders_inner(false);
         }
 
         ctrl
     }
 
     fn preload_cached_thumbnails(&self) {
+        let thumb_dir = self.data_dir.join("thumbnails");
+        prune_legacy_thumbnails(&thumb_dir);
         let items = self.items.get_untracked();
         let mut loaded = HashMap::new();
         for item in &items {
             let key = thumbnail_key(item);
-            let path = self.data_dir.join("thumbnails").join(format!("{key}.jpg"));
+            let path = thumb_dir.join(format!("{key}.jpg"));
             if let Ok(bytes) = fs::read(&path) {
                 loaded.insert(key, jpeg_data_uri(&bytes));
             }
@@ -1331,40 +1358,577 @@ impl VetraController {
         if !self.player_state.get_untracked().loaded {
             return;
         }
-        let this = self.clone();
-        spawn(async move {
-            let default_name = format!("Vetra-{}.png", Local::now().format("%Y%m%d-%H%M%S"));
-            let dialog = SaveDialog::new()
-                .title("保存视频截图")
-                .file_name(default_name)
-                .filter(FileFilter::new("PNG 图片", ["png"]));
-            match pick_save_path(dialog).await {
-                Ok(Some(path)) => {
+        let settings = self.settings.get_untracked();
+        let dir = settings.effective_screenshot_dir(&self.data_dir);
+        let stamp = Local::now().format("%Y%m%d-%H%M%S").to_string();
+
+        if settings.screenshot_ask_every_time {
+            let this = self.clone();
+            drop(spawn(async move {
+                let default_name = format!("Vetra-{stamp}.png");
+                let dialog = SaveDialog::new()
+                    .title("保存视频截图")
+                    .directory(dir)
+                    .file_name(default_name)
+                    .filter(FileFilter::new("PNG 图片", ["png"]));
+                match pick_save_path(dialog).await {
+                    Ok(Some(path)) => {
+                        let display = path.display().to_string();
+                        let bridge = this.bridge.clone();
+                        let path_str = path.to_string_lossy().into_owned();
+                        let shot_res = blocking(move || bridge.screenshot(path_str))
+                            .await
+                            .unwrap_or_else(|e| Err(e.to_string()));
+                        match shot_res {
+                            Ok(()) => {
+                                ui::toast(
+                                    Toast::new("截图已保存")
+                                        .description(display)
+                                        .success(),
+                                );
+                            }
+                            Err(err) => {
+                                ui::toast(Toast::new("截图失败").description(err).error());
+                            }
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        ui::toast(Toast::new("打开保存对话框失败").description(err).error());
+                    }
+                }
+            }));
+        } else {
+            let bridge = self.bridge.clone();
+            drop(spawn(async move {
+                let shot_res = blocking(move || -> Result<String, String> {
+                    fs::create_dir_all(&dir)
+                        .map_err(|e| format!("创建截图目录失败 ({})：{e}", dir.display()))?;
+                    let path = next_screenshot_path(&dir, &stamp);
                     let display = path.display().to_string();
-                    let bridge = this.bridge.clone();
                     let path_str = path.to_string_lossy().into_owned();
-                    let shot_res = blocking(move || bridge.screenshot(path_str))
-                        .await
-                        .unwrap_or_else(|e| Err(e.to_string()));
-                    match shot_res {
-                        Ok(()) => {
-                            ui::toast(
-                                Toast::new("截图已保存")
-                                    .description(display)
-                                    .success(),
-                            );
-                        }
-                        Err(err) => {
-                            ui::toast(Toast::new("截图失败").description(err).error());
-                        }
+                    bridge.screenshot(path_str)?;
+                    Ok(display)
+                })
+                .await
+                .unwrap_or_else(|e| Err(e.to_string()));
+                match shot_res {
+                    Ok(display) => {
+                        ui::toast(Toast::new("截图已保存").description(display).success());
+                    }
+                    Err(err) => {
+                        ui::toast(Toast::new("截图失败").description(err).error());
+                    }
+                }
+            }));
+        }
+    }
+
+    // ---- Settings & Library Folders ----------------------------------------
+
+    fn apply_theme_mode(&self, theme: AppTheme) {
+        self.stop_theme_watch();
+        let resolved = theme.resolve_appearance();
+        set_color_scheme(resolved);
+        if theme == AppTheme::System {
+            let last = Rc::new(RefCell::new(resolved));
+            let handle = set_interval(Duration::from_millis(1500), move || {
+                let next = AppTheme::System.resolve_appearance();
+                let mut prev = last.borrow_mut();
+                if *prev != next {
+                    *prev = next;
+                    set_color_scheme(next);
+                }
+            });
+            *self.theme_watch_task.borrow_mut() = Some(handle);
+        }
+    }
+
+    fn stop_theme_watch(&self) {
+        if let Some(handle) = self.theme_watch_task.borrow_mut().take() {
+            handle.cancel();
+        }
+    }
+
+    pub fn set_settings_tab(&self, tab: &str) {
+        self.settings_tab.set(SharedString::from(tab.to_owned()));
+    }
+
+    pub fn set_app_theme(&self, theme: AppTheme) {
+        let (snapshot, save_res) = {
+            let mut store = self.settings_store.borrow_mut();
+            store.theme = theme;
+            let res = store.save();
+            (store.clone(), res)
+        };
+        self.settings.set(snapshot);
+        self.apply_theme_mode(theme);
+        if let Err(err) = save_res {
+            ui::toast(Toast::new("保存外观设置失败").description(err).error());
+        }
+    }
+
+    pub fn pick_library_folder(&self) {
+        let this = self.clone();
+        drop(spawn(async move {
+            let dialog = OpenDialog::folders().title("添加媒体库位置");
+            match pick_paths(dialog).await {
+                Ok(Some(paths)) => {
+                    for path in paths {
+                        this.add_library_folder(path);
                     }
                 }
                 Ok(None) => {}
                 Err(err) => {
-                    ui::toast(Toast::new("打开保存对话框失败").description(err).error());
+                    ui::toast(Toast::new("打开文件夹选择器失败").description(err).error());
                 }
             }
+        }));
+    }
+
+    pub fn add_library_folder(&self, path: PathBuf) {
+        let add_res = {
+            let mut store = self.settings_store.borrow_mut();
+            match store.add_library_folder(&path) {
+                Ok((canonical, true)) => {
+                    let save_res = store.save();
+                    Ok(Some((canonical, store.clone(), save_res)))
+                }
+                Ok((_, false)) => Ok(None),
+                Err(err) => Err(err),
+            }
+        };
+
+        let (canonical, snapshot, save_res) = match add_res {
+            Ok(Some(added)) => added,
+            Ok(None) => {
+                ui::toast(Toast::new("该文件夹已在媒体库位置中").info());
+                return;
+            }
+            Err(err) => {
+                ui::toast(Toast::new("添加媒体库位置失败").description(err).error());
+                return;
+            }
+        };
+
+        self.settings.set(snapshot);
+        if let Err(err) = save_res {
+            ui::toast(Toast::new("保存设置失败").description(err).error());
+        }
+
+        if self.busy.get_untracked() {
+            ui::toast(
+                Toast::new("已添加媒体库位置")
+                    .description("当前正在扫描中，稍后可点击重新扫描")
+                    .info(),
+            );
+            return;
+        }
+
+        self.busy.set(true);
+        let this = self.clone();
+        let scan_path = PathBuf::from(canonical);
+        drop(spawn(async move {
+            let res = blocking(move || discover(&[scan_path]))
+                .await
+                .unwrap_or_else(|e| Err(format!("扫描任务异常：{e}")));
+            this.busy.set(false);
+            match res {
+                Ok(found) => {
+                    let total_found = found.len();
+                    let (added_count, snapshot, save_res) = {
+                        let mut lib = this.library.borrow_mut();
+                        let before_len = lib.items.len();
+                        lib.merge(found);
+                        let added_count = lib.items.len().saturating_sub(before_len);
+                        let save_res = lib.save();
+                        let snapshot = lib.items.clone();
+                        (added_count, snapshot, save_res)
+                    };
+                    this.items.set(snapshot);
+                    if let Err(err) = save_res {
+                        ui::toast(Toast::new("保存媒体库失败").description(err).error());
+                    } else if added_count > 0 {
+                        ui::toast(
+                            Toast::new("已添加媒体库位置")
+                                .description(format!("新增 {added_count} 个视频"))
+                                .success(),
+                        );
+                    } else if total_found > 0 {
+                        ui::toast(
+                            Toast::new("已添加媒体库位置")
+                                .description(format!("检测到 {total_found} 个已有视频"))
+                                .success(),
+                        );
+                    } else {
+                        ui::toast(
+                            Toast::new("已添加媒体库位置")
+                                .description("暂未发现支持的视频文件")
+                                .success(),
+                        );
+                    }
+                }
+                Err(err) => {
+                    ui::toast(Toast::new("扫描媒体库位置失败").description(err).error());
+                }
+            }
+        }));
+    }
+
+    pub fn remove_library_folder(&self, folder: &str) {
+        let removed_entry = {
+            let mut store = self.settings_store.borrow_mut();
+            if !store.remove_library_folder(folder) {
+                None
+            } else {
+                let kept: Vec<PathBuf> = store.library_folders.iter().map(PathBuf::from).collect();
+                let save_res = store.save();
+                Some((kept, store.clone(), save_res))
+            }
+        };
+        let Some((kept_folders, settings_snapshot, settings_save_res)) = removed_entry else {
+            return;
+        };
+
+        self.settings.set(settings_snapshot);
+        if let Err(err) = settings_save_res {
+            ui::toast(Toast::new("保存设置失败").description(err).error());
+        }
+
+        let (removed, snapshot, lib_save_res) = {
+            let mut lib = self.library.borrow_mut();
+            let removed = lib.remove_in_folder(Path::new(folder), &kept_folders);
+            let save_res = if removed.is_empty() {
+                Ok(())
+            } else {
+                lib.save()
+            };
+            let snapshot = lib.items.clone();
+            (removed, snapshot, save_res)
+        };
+
+        if !removed.is_empty() {
+            self.apply_removed_media(&removed, snapshot);
+        }
+
+        if let Err(err) = lib_save_res {
+            ui::toast(Toast::new("更新媒体库失败").description(err).error());
+        } else if !removed.is_empty() {
+            ui::toast(
+                Toast::new("已移除媒体库位置")
+                    .description(format!("同时移除了 {} 个关联视频", removed.len()))
+                    .info(),
+            );
+        } else {
+            ui::toast(Toast::new("已移除媒体库位置").info());
+        }
+    }
+
+    pub fn rescan_library_folders(&self) {
+        self.rescan_library_folders_inner(true);
+    }
+
+    fn rescan_library_folders_inner(&self, interactive: bool) {
+        if self.busy.get_untracked() {
+            if interactive {
+                ui::toast(Toast::new("正在扫描，请稍候").info());
+            }
+            return;
+        }
+        let folders = self.settings_store.borrow().library_folders.clone();
+        if folders.is_empty() {
+            if interactive {
+                ui::toast(Toast::new("尚未添加媒体库位置").info());
+            }
+            return;
+        }
+
+        self.busy.set(true);
+        let this = self.clone();
+        drop(spawn(async move {
+            let res = blocking(move || {
+                let mut scanned_folders = Vec::new();
+                let mut discovered_items = Vec::new();
+                let mut discovered_paths = HashSet::new();
+                let mut warnings = Vec::new();
+
+                for folder_str in folders {
+                    let folder_path = PathBuf::from(&folder_str);
+                    if !folder_path.is_dir() {
+                        warnings.push(format!("目录不可访问：{}", folder_path.display()));
+                        continue;
+                    }
+                    let scan_root =
+                        fs::canonicalize(&folder_path).unwrap_or_else(|_| folder_path.clone());
+                    match discover(std::slice::from_ref(&scan_root)) {
+                        Ok(found) => {
+                            if scan_root != folder_path {
+                                scanned_folders.push(folder_path);
+                            }
+                            scanned_folders.push(scan_root);
+                            for item in found {
+                                discovered_paths.insert(item.path.clone());
+                                discovered_items.push(item);
+                            }
+                        }
+                        Err(err) => {
+                            warnings.push(err);
+                        }
+                    }
+                }
+
+                (
+                    scanned_folders,
+                    discovered_items,
+                    discovered_paths,
+                    warnings,
+                )
+            })
+            .await;
+
+            this.busy.set(false);
+            let Ok((scanned_folders, discovered_items, discovered_paths, warnings)) = res else {
+                if interactive {
+                    ui::toast(Toast::new("扫描媒体库失败").error());
+                }
+                return;
+            };
+
+            let (added_count, pruned, changed, snapshot, save_res) = {
+                let mut lib = this.library.borrow_mut();
+                let before_len = lib.items.len();
+                let before_items = lib.items.clone();
+                lib.merge(discovered_items);
+                let added_count = lib.items.len().saturating_sub(before_len);
+                let pruned = lib.prune_missing_in_folders(&scanned_folders, &discovered_paths);
+                let changed = added_count > 0 || !pruned.is_empty() || lib.items != before_items;
+                let save_res = if changed { lib.save() } else { Ok(()) };
+                let snapshot = lib.items.clone();
+                (added_count, pruned, changed, snapshot, save_res)
+            };
+
+            if !pruned.is_empty() {
+                this.apply_removed_media(&pruned, snapshot);
+            } else if changed {
+                this.items.set(snapshot);
+            }
+
+            let pruned_count = pruned.len();
+            let warn_count = warnings.len();
+            if let Err(err) = save_res {
+                ui::toast(Toast::new("保存媒体库失败").description(err).error());
+            } else if warn_count > 0 {
+                let mut parts = Vec::new();
+                if added_count > 0 {
+                    parts.push(format!("新增 {added_count} 个视频"));
+                }
+                if pruned_count > 0 {
+                    parts.push(format!("清理 {pruned_count} 个失效条目"));
+                }
+                parts.push(format!("跳过 {warn_count} 个不可访问目录"));
+                ui::toast(
+                    Toast::new("媒体库扫描完成")
+                        .description(parts.join("，"))
+                        .warning(),
+                );
+            } else if added_count > 0 || pruned_count > 0 {
+                let desc = match (added_count, pruned_count) {
+                    (a, p) if a > 0 && p > 0 => format!("新增 {a} 个视频，清理 {p} 个失效条目"),
+                    (a, _) if a > 0 => format!("新增 {a} 个视频"),
+                    (_, p) => format!("清理 {p} 个失效条目"),
+                };
+                ui::toast(Toast::new("媒体库已同步").description(desc).success());
+            } else if interactive {
+                ui::toast(
+                    Toast::new("媒体库已是最新")
+                        .description("未发现新增或失效视频")
+                        .info(),
+                );
+            }
+        }));
+    }
+
+    fn apply_removed_media(&self, removed: &[Media], snapshot: Vec<Media>) {
+        let removed_paths: HashSet<String> = removed.iter().map(|m| m.path.clone()).collect();
+        let removed_thumb_keys: Vec<String> = removed.iter().map(thumbnail_key).collect();
+
+        self.items.set(snapshot);
+        self.queue.update(|q| q.retain(|p| !removed_paths.contains(p)));
+        self.selected_paths
+            .update(|set| set.retain(|p| !removed_paths.contains(p)));
+        self.thumbs.update(|map| {
+            for key in &removed_thumb_keys {
+                map.remove(key);
+            }
         });
+        {
+            let mut pending = self.pending_thumbs.borrow_mut();
+            for key in &removed_thumb_keys {
+                pending.remove(key);
+            }
+        }
+
+        if self
+            .current
+            .get_untracked()
+            .is_some_and(|curr| removed_paths.contains(&curr))
+        {
+            self.stop_playback();
+        }
+
+        if self.manage_mode.get_untracked() {
+            let page = self.page.get_untracked();
+            if self.filtered_items_untracked(page.as_ref()).is_empty() {
+                self.exit_manage_mode();
+            }
+        }
+    }
+
+    pub fn effective_screenshot_dir(&self) -> PathBuf {
+        self.settings_store
+            .borrow()
+            .effective_screenshot_dir(&self.data_dir)
+    }
+
+    pub fn pick_screenshot_dir(&self) {
+        let this = self.clone();
+        let start_dir = self.effective_screenshot_dir();
+        drop(spawn(async move {
+            let mut dialog = OpenDialog::folders().title("选择截图保存位置");
+            if start_dir.is_dir() {
+                dialog = dialog.directory(start_dir);
+            }
+            match pick_paths(dialog).await {
+                Ok(Some(paths)) => {
+                    if let Some(first) = paths.into_iter().next() {
+                        this.set_screenshot_dir(Some(first));
+                    }
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    ui::toast(Toast::new("打开文件夹选择器失败").description(err).error());
+                }
+            }
+        }));
+    }
+
+    pub fn set_screenshot_dir(&self, dir: Option<PathBuf>) {
+        let normalized = dir
+            .map(|p| {
+                fs::canonicalize(&p)
+                    .unwrap_or(p)
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .filter(|s| !s.trim().is_empty());
+        let is_custom = normalized.is_some();
+        let (snapshot, save_res) = {
+            let mut store = self.settings_store.borrow_mut();
+            store.screenshot_dir = normalized;
+            let res = store.save();
+            (store.clone(), res)
+        };
+        self.settings.set(snapshot);
+        if let Err(err) = save_res {
+            ui::toast(Toast::new("保存截图设置失败").description(err).error());
+        } else if is_custom {
+            ui::toast(Toast::new("截图保存位置已更新").success());
+        } else {
+            ui::toast(Toast::new("已恢复默认截图保存位置").success());
+        }
+    }
+
+    pub fn set_screenshot_ask_every_time(&self, ask: bool) {
+        let (snapshot, save_res) = {
+            let mut store = self.settings_store.borrow_mut();
+            store.screenshot_ask_every_time = ask;
+            let res = store.save();
+            (store.clone(), res)
+        };
+        self.settings.set(snapshot);
+        if let Err(err) = save_res {
+            ui::toast(Toast::new("保存截图设置失败").description(err).error());
+        }
+    }
+
+    pub fn clear_thumbnail_cache(&self) {
+        let thumb_dir = self.data_dir.join("thumbnails");
+        let mut removed_count = 0usize;
+        let mut first_err: Option<String> = None;
+
+        match fs::read_dir(&thumb_dir) {
+            Ok(entries) => {
+                for entry in entries {
+                    match entry {
+                        Ok(entry) => {
+                            let path = entry.path();
+                            let is_file = entry
+                                .file_type()
+                                .is_ok_and(|ft| ft.is_file() || ft.is_symlink());
+                            if is_file {
+                                match fs::remove_file(&path) {
+                                    Ok(()) => removed_count += 1,
+                                    Err(err) if first_err.is_none() => {
+                                        first_err = Some(format!(
+                                            "删除 {} 失败：{err}",
+                                            path.display()
+                                        ));
+                                    }
+                                    Err(_) => {}
+                                }
+                            }
+                        }
+                        Err(err) if first_err.is_none() => {
+                            first_err = Some(format!("读取缓存目录失败：{err}"));
+                        }
+                        Err(_) => {}
+                    }
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                first_err = Some(format!("读取缓存目录失败：{err}"));
+            }
+        }
+
+        self.thumbs.set(HashMap::new());
+        self.pending_thumbs.borrow_mut().clear();
+
+        if let Some(err) = first_err {
+            ui::toast(
+                Toast::new("清理缩略图缓存未完全完成")
+                    .description(err)
+                    .warning(),
+            );
+        } else if removed_count > 0 {
+            ui::toast(
+                Toast::new("已清理缩略图缓存")
+                    .description(format!("共移除 {removed_count} 个缓存文件"))
+                    .success(),
+            );
+        } else {
+            ui::toast(
+                Toast::new("已清理缩略图缓存")
+                    .description("缓存目录已为空")
+                    .info(),
+            );
+        }
+    }
+
+    pub fn reset_settings(&self) {
+        let (snapshot, save_res) = {
+            let mut store = self.settings_store.borrow_mut();
+            store.reset_defaults();
+            let res = store.save();
+            (store.clone(), res)
+        };
+        self.settings.set(snapshot);
+        self.apply_theme_mode(AppTheme::Dark);
+        if let Err(err) = save_res {
+            ui::toast(Toast::new("恢复默认设置失败").description(err).error());
+        } else {
+            ui::toast(Toast::new("已恢复默认设置").success());
+        }
     }
 
     pub fn handle_file_drop(&self, uris: &[String]) {
@@ -1726,6 +2290,7 @@ impl VetraController {
     }
 
     pub fn shutdown(&self) {
+        self.stop_theme_watch();
         self.hide_seek_preview();
         self.scrub_position.set(None);
         self.preview_tracker.borrow_mut().reset_all();
@@ -1766,6 +2331,27 @@ fn file_uri_to_path(uri: &str) -> Option<PathBuf> {
         i += 1;
     }
     String::from_utf8(bytes).ok().map(PathBuf::from)
+}
+
+fn prune_legacy_thumbnails(thumb_dir: &Path) {
+    let Ok(entries) = fs::read_dir(thumb_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let is_file = entry
+            .file_type()
+            .is_ok_and(|ft| ft.is_file() || ft.is_symlink());
+        if !is_file {
+            continue;
+        }
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if name_str.ends_with(".jpg") && !name_str.starts_with(THUMBNAIL_CACHE_PREFIX) {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1871,5 +2457,26 @@ mod tests {
         };
         assert_eq!(cfg.data_dir, PathBuf::from("/tmp/vetra-test"));
         assert_eq!(cfg.initial_paths, vec![PathBuf::from("movie.mkv")]);
+    }
+
+    #[test]
+    fn prune_legacy_thumbnails_removes_only_unversioned_jpgs() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let legacy = dir.path().join("0123456789abcdef.jpg");
+        let current = dir
+            .path()
+            .join(format!("{THUMBNAIL_CACHE_PREFIX}0123456789abcdef.jpg"));
+        let other = dir.path().join("keep.txt");
+        fs::write(&legacy, b"old").expect("write legacy");
+        fs::write(&current, b"new").expect("write current");
+        fs::write(&other, b"keep").expect("write other");
+
+        prune_legacy_thumbnails(dir.path());
+        assert!(!legacy.exists(), "legacy thumbnail must be removed");
+        assert!(current.exists(), "versioned thumbnail must stay");
+        assert!(other.exists(), "non-jpg file must stay");
+
+        prune_legacy_thumbnails(dir.path());
+        assert!(current.exists(), "cleanup must be idempotent");
     }
 }

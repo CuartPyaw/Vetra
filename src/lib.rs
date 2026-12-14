@@ -7,6 +7,7 @@ pub mod mpv;
 #[cfg(target_os = "linux")]
 pub mod platform_linux;
 pub mod player_bridge;
+pub mod settings;
 pub mod state;
 pub mod ui;
 
@@ -291,6 +292,9 @@ fn bind_shortcuts(ctrl: &VetraController) {
     let c = ctrl.clone();
     on_key("m", move |_| c.cycle_mute());
 
+    let c = ctrl.clone();
+    on_key("s", move |_| c.take_screenshot());
+
     // F11 is handled natively by NSH on Linux/Windows (`on_mode_change` syncs `fullscreen`);
     // bind `F` as the single-key fullscreen toggle.
     let c = ctrl.clone();
@@ -362,15 +366,14 @@ fn build_title_bar(ctrl: VetraController) -> impl IntoElement {
 fn build_sidebar(ctrl: VetraController) -> impl IntoElement {
     let ctrl_count = ctrl.clone();
     let page = ctrl.page;
-    let current = ctrl.current;
 
-    let nav_item = |target: &'static str, label: &'static str, icon: IconName, disabled: bool| {
+    let nav_item = |target: &'static str, label: &'static str, icon: IconName| {
         let c_nav = ctrl.clone();
         ui::sidebar_item(
             label,
             icon,
             move || page.get().as_ref() == target,
-            move || disabled && current.get().is_none(),
+            || false,
             move || c_nav.navigate(target),
         )
         .into_element()
@@ -423,20 +426,15 @@ fn build_sidebar(ctrl: VetraController) -> impl IntoElement {
                 "媒体库",
                 true,
                 [
-                    nav_item("视频库", "视频库", IconName::Folder, false),
-                    nav_item("最近播放", "最近播放", IconName::Calendar, false),
-                    nav_item("收藏", "收藏", IconName::Heart, false),
+                    nav_item("视频库", "视频库", IconName::Folder),
+                    nav_item("最近播放", "最近播放", IconName::Calendar),
+                    nav_item("收藏", "收藏", IconName::Heart),
                 ],
-            ),
-            ui::sidebar_section(
-                "放映中",
-                false,
-                [nav_item("正在播放", "正在播放", IconName::Eye, true)],
             ),
             ui::sidebar_section(
                 "系统",
                 false,
-                [nav_item("设置", "设置与快捷键", IconName::Settings, false)],
+                [nav_item("设置", "设置", IconName::Settings)],
             ),
         ],
     )
@@ -1006,7 +1004,7 @@ fn build_empty_library(ctrl: VetraController, tab: LibraryTab) -> impl IntoEleme
                 .rounded(px(ui::RADIUS_FULL))
                 .items_center()
                 .justify_center()
-                .bg(rgba(0xffff_ff0c))
+                .bg(ui::glass_subtle_bg())
                 .border(px(tokens::BORDER))
                 .border_color(ui::glass_hairline())
                 .text_color(tokens::secondary)
@@ -1110,9 +1108,9 @@ fn build_media_card(
         .rounded(px(ui::RADIUS_XL))
         .bg(ui::glass_card_bg())
         .bg_linear(deg(158.0))
-        .gradient_from(rgba(0xffff_ff14))
-        .gradient_via(rgba(0xffff_ff04))
-        .gradient_to(rgba(0x0a84_ff0a))
+        .gradient_from(ui::glass_sheen_from())
+        .gradient_via(ui::glass_sheen_via())
+        .gradient_to(ui::glass_sheen_to())
         .border(px(tokens::BORDER))
         .border_color(move || {
             if manage_mode.get() && is_selected.get() {
@@ -1125,7 +1123,7 @@ fn build_media_card(
         .transition()
         .style_with(move |s| ui::apply_spring_ease(s, ui::spring_snappy()))
         .hover(|s| {
-            s.border_color(rgba(0x7dd3_fc58))
+            s.border_color(ui::glass_focus_border())
                 .shadow(ui::card_hover_shadow())
                 .translate_y(px(-2.0))
         })
@@ -1440,8 +1438,8 @@ fn build_player_header(ctrl: VetraController) -> impl IntoElement {
         .gap(px(tokens::SPACE_3))
         .bg(ui::glass_dock_bg())
         .bg_linear(deg(180.0))
-        .gradient_from(rgba(0xffff_ff0e))
-        .gradient_to(rgba(0xffff_ff00))
+        .gradient_from(ui::glass_sheen_via())
+        .gradient_to(AdaptiveColor::TRANSPARENT)
         .border_b(px(tokens::BORDER))
         .border_color(ui::glass_hairline())
         .child(
@@ -1530,8 +1528,8 @@ fn build_queue_panel(ctrl: VetraController, open: Memo<bool>) -> impl IntoElemen
         .flex_shrink_0()
         .bg(ui::glass_island_bg())
         .bg_linear(deg(160.0))
-        .gradient_from(rgba(0xffff_ff12))
-        .gradient_to(rgba(0x0a84_ff08))
+        .gradient_from(ui::glass_sheen_via())
+        .gradient_to(ui::glass_sheen_to())
         .border_l(px(tokens::BORDER))
         .border_color(ui::glass_hairline())
         .child(
@@ -1810,7 +1808,7 @@ fn build_tracks_bar(ctrl: VetraController) -> impl IntoElement {
                         .rounded(px(ui::RADIUS_FULL))
                         .border(px(tokens::BORDER))
                         .border_color(ui::glass_border())
-                        .bg(rgba(0xffff_ff0e))
+                        .bg(ui::glass_subtle_bg())
                         .text_color(ui::control_fg())
                         .text_size(px(tokens::TEXT_SM))
                         .cursor_pointer()
@@ -1930,8 +1928,8 @@ fn build_transport_bar(ctrl: VetraController) -> impl IntoElement {
         .gap(px(tokens::SPACE_2))
         .bg(ui::glass_dock_bg())
         .bg_linear(deg(180.0))
-        .gradient_from(rgba(0xffff_ff10))
-        .gradient_to(rgba(0xffff_ff00))
+        .gradient_from(ui::glass_sheen_via())
+        .gradient_to(AdaptiveColor::TRANSPARENT)
         .border_t(px(tokens::BORDER))
         .border_color(ui::glass_border())
         .shadow(ui::glass_dock_shadow())
@@ -2234,8 +2232,8 @@ fn build_seek_preview_overlay(ctrl: VetraController) -> impl IntoElement {
             .rounded(px(ui::RADIUS_XL))
             .bg(ui::glass_popover_bg())
             .bg_linear(deg(155.0))
-            .gradient_from(rgba(0xffff_ff18))
-            .gradient_to(rgba(0x0a84_ff0c))
+            .gradient_from(ui::glass_sheen_from())
+            .gradient_to(ui::glass_sheen_to())
             .border(px(tokens::BORDER))
             .border_color(ui::glass_border_strong())
             .shadow(ui::popover_shadow())
@@ -2290,9 +2288,9 @@ fn build_mini_player(ctrl: VetraController) -> impl IntoElement {
                 .rounded(px(ui::RADIUS_GLASS))
                 .bg(ui::glass_island_bg())
                 .bg_linear(deg(155.0))
-                .gradient_from(rgba(0xffff_ff1a))
-                .gradient_via(rgba(0xffff_ff06))
-                .gradient_to(rgba(0x0a84_ff10))
+                .gradient_from(ui::glass_sheen_from())
+                .gradient_via(ui::glass_sheen_via())
+                .gradient_to(ui::glass_sheen_to())
                 .border(px(tokens::BORDER))
                 .border_color(ui::glass_border_strong())
                 .shadow(ui::glass_island_shadow())
@@ -2379,20 +2377,21 @@ fn build_mini_player(ctrl: VetraController) -> impl IntoElement {
         )
 }
 
-fn build_settings_view(ctrl: VetraController) -> impl IntoElement {
-    let data_dir_display = ctrl.data_dir.display().to_string();
+/// Stable test ids for the per-folder remove buttons (`settings-remove-folder-{idx}`).
+const FOLDER_REMOVE_IDS: [&str; 8] = [
+    "settings-remove-folder-0",
+    "settings-remove-folder-1",
+    "settings-remove-folder-2",
+    "settings-remove-folder-3",
+    "settings-remove-folder-4",
+    "settings-remove-folder-5",
+    "settings-remove-folder-6",
+    "settings-remove-folder-7",
+];
 
-    let shortcuts: &[(&str, &str)] = &[
-        ("打开视频", "mod-o"),
-        ("添加文件夹", "mod-shift-o"),
-        ("播放 / 暂停", "space"),
-        ("播放 / 暂停（备用）", "k"),
-        ("后退 / 前进 5 秒", "left"),
-        ("调节音量", "up"),
-        ("静音切换", "m"),
-        ("全屏切换", "f"),
-        ("退出全屏 / 返回视频库", "esc"),
-    ];
+fn build_settings_view(ctrl: VetraController) -> impl IntoElement {
+    let ctrl_tabs = ctrl.clone();
+    let ctrl_content = ctrl.clone();
 
     let scroll_ref = element_ref();
     ui::bind_scroll_to_top(scroll_ref, ctrl.scroll_top_tick);
@@ -2407,35 +2406,442 @@ fn build_settings_view(ctrl: VetraController) -> impl IntoElement {
             .child(
                 view()
                     .gap(px(tokens::SPACE_1))
-                    .child(om::heading("设置与快捷键"))
-                    .child(om::caption("少一点操作，多一点沉浸。")),
+                    .child(om::heading("设置"))
+                    .child(om::caption("按你的方式，定制你的放映室。")),
             )
-            .child(ui::glass_panel("键盘快捷键").children(shortcuts.iter().map(
-                |&(label, chord)| {
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .py(px(tokens::SPACE_1))
-                        .child(om::body(label))
-                        .child(ui::shortcut(chord))
-                },
-            )))
-            .child(
-                ui::glass_panel("播放与隐私")
-                    .child(om::body(
-                        "播放进度每 5 秒及退出时原子保存；下次打开自动续播。视频文件始终保留在原位置。",
-                    ))
-                    .child(om::caption(
-                        "纯 Rust NSH 液态玻璃界面 · libmpv 双实例（主播放 + 独立抢占式取帧）",
-                    ))
-                    .child(
-                        om::code(format!("状态目录：{data_dir_display}"))
-                            .rounded(px(ui::RADIUS_MD))
-                            .px(px(tokens::SPACE_2))
-                            .py(px(2.0)),
-                    ),
-            )
-            .child(om::caption(concat!("Vetra ", env!("CARGO_PKG_VERSION"), " · 把时间留给好故事。"))),
+            .child(build_settings_tab_bar(&ctrl_tabs))
+            .child(dynamic(move || {
+                let tab = ctrl_content.settings_tab.get();
+                let tab: &str = tab.as_ref();
+                match tab {
+                    "外观" => build_settings_appearance(ctrl_content.clone()).into_element(),
+                    "快捷键" => build_settings_shortcuts().into_element(),
+                    "高级" => build_settings_advanced(ctrl_content.clone()).into_element(),
+                    _ => build_settings_basic(ctrl_content.clone()).into_element(),
+                }
+            })),
     )
+}
+
+fn build_settings_tab_bar(ctrl: &VetraController) -> impl IntoElement {
+    let tab_button = |label: &'static str, test_id: &'static str| {
+        let c_active = ctrl.clone();
+        let c_press = ctrl.clone();
+        ui::settings_tab_button(
+            label,
+            test_id,
+            move || c_active.settings_tab.get().as_ref() == label,
+            move || c_press.set_settings_tab(label),
+        )
+        .into_element()
+    };
+
+    view()
+        .flex_row()
+        .self_start()
+        .items_center()
+        .gap(px(tokens::SPACE_1))
+        .p(px(tokens::SPACE_1))
+        .rounded(px(ui::RADIUS_FULL))
+        .bg(ui::glass_card_bg())
+        .bg_linear(deg(155.0))
+        .gradient_from(ui::glass_sheen_from())
+        .gradient_via(ui::glass_sheen_via())
+        .gradient_to(ui::glass_sheen_to())
+        .border(px(tokens::BORDER))
+        .border_color(ui::glass_border())
+        .shadow(ui::glass_pill_shadow())
+        .children([
+            tab_button("基础", "settings-tab-basic"),
+            tab_button("外观", "settings-tab-appearance"),
+            tab_button("快捷键", "settings-tab-shortcuts"),
+            tab_button("高级", "settings-tab-advanced"),
+        ])
+}
+
+fn build_settings_basic(ctrl: VetraController) -> impl IntoElement {
+    let c_add = ctrl.clone();
+    let c_add_dis = ctrl.clone();
+    let c_rescan = ctrl.clone();
+    let c_rescan_dis = ctrl.clone();
+    let c_folders = ctrl.clone();
+    let c_dir = ctrl.clone();
+    let c_change = ctrl.clone();
+    let c_reset_dir = ctrl.clone();
+    let c_reset_dir_dis = ctrl.clone();
+    let c_toggle_val = ctrl.clone();
+    let c_toggle_set = ctrl;
+
+    let library_panel = ui::glass_panel("媒体库位置")
+        .child(om::caption(
+            "管理本地视频文件夹。启动时自动扫描新增视频，移除位置仅从媒体库移除该目录下视频，不删除原文件。",
+        ))
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(tokens::SPACE_2))
+                .py(px(tokens::SPACE_1))
+                .child(ui::action_button(
+                    "添加文件夹",
+                    Some("settings-add-folder"),
+                    ui::ActionButtonVariant::TintedPrimary,
+                    ui::ActionIconHover::Lift,
+                    media_svg(MediaGlyph::FolderPlus, 15.0),
+                    move || c_add_dis.busy.get(),
+                    move || c_add.pick_library_folder(),
+                ))
+                .child(ui::action_button(
+                    "重新扫描",
+                    Some("settings-rescan-folders"),
+                    ui::ActionButtonVariant::Secondary,
+                    ui::ActionIconHover::Spin,
+                    media_svg(MediaGlyph::RefreshCw, 15.0),
+                    move || {
+                        c_rescan_dis.busy.get()
+                            || c_rescan_dis.settings.get().library_folders.is_empty()
+                    },
+                    move || c_rescan.rescan_library_folders(),
+                )),
+        )
+        .child(dynamic(move || {
+            let folders = c_folders.settings.get().library_folders;
+            if folders.is_empty() {
+                view()
+                    .px(px(tokens::SPACE_3))
+                    .py(px(tokens::SPACE_3))
+                    .rounded(px(ui::RADIUS_LG))
+                    .bg(ui::glass_subtle_bg())
+                    .border(px(tokens::BORDER))
+                    .border_color(ui::glass_hairline())
+                    .child(om::caption(
+                        "尚未添加媒体库位置。点击「添加文件夹」开始管理你的视频目录。",
+                    ))
+                    .into_element()
+            } else {
+                let c = c_folders.clone();
+                view()
+                    .gap(px(tokens::SPACE_2))
+                    .children(folders.into_iter().enumerate().map(move |(idx, folder)| {
+                        build_settings_folder_row(c.clone(), idx, folder)
+                    }))
+                    .into_element()
+            }
+        }));
+
+    let screenshot_panel = ui::glass_panel("截图 / 帧捕获")
+        .child(dynamic(move || {
+            let settings = c_dir.settings.get();
+            let dir = c_dir.effective_screenshot_dir().display().to_string();
+            let is_default = !settings.is_custom_screenshot_dir();
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(tokens::SPACE_3))
+                .px(px(tokens::SPACE_3))
+                .py(px(tokens::SPACE_2 + 2.0))
+                .rounded(px(ui::RADIUS_LG))
+                .bg(ui::glass_inset_bg())
+                .border(px(tokens::BORDER))
+                .border_color(ui::glass_hairline())
+                .child(
+                    view()
+                        .flex_shrink_0()
+                        .text_color(tokens::secondary)
+                        .child(media_svg(MediaGlyph::Camera, 15.0)),
+                )
+                .child(
+                    text(dir)
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .truncate()
+                        .font_family(tokens::font_mono)
+                        .text_size(px(tokens::TEXT_SM))
+                        .text_color(tokens::foreground),
+                )
+                .child(when(
+                    move || is_default,
+                    move || {
+                        om::badge("默认")
+                            .outline(true)
+                            .rounded(px(ui::RADIUS_FULL))
+                            .px(px(tokens::SPACE_2))
+                            .self_center()
+                    },
+                ))
+                .into_element()
+        }))
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(tokens::SPACE_2))
+                .py(px(tokens::SPACE_1))
+                .child(ui::action_button(
+                    "更改位置",
+                    Some("settings-change-screenshot-dir"),
+                    ui::ActionButtonVariant::Secondary,
+                    ui::ActionIconHover::Lift,
+                    om::icon(IconName::Folder).size(14.0),
+                    || false,
+                    move || c_change.pick_screenshot_dir(),
+                ))
+                .child(ui::action_button(
+                    "恢复默认",
+                    Some("settings-reset-screenshot-dir"),
+                    ui::ActionButtonVariant::Secondary,
+                    ui::ActionIconHover::Spin,
+                    media_svg(MediaGlyph::RotateCcw, 14.0),
+                    move || !c_reset_dir_dis.settings.get().is_custom_screenshot_dir(),
+                    move || c_reset_dir.set_screenshot_dir(None),
+                )),
+        )
+        .child(ui::settings_row(
+            "每次保存时询问位置",
+            "关闭时点击视频截图直接静默保存到上方目录；开启后每次弹窗选择保存路径。",
+            om::switch("")
+                .test_id("settings-screenshot-ask-toggle")
+                .accessibility_label(Some(SharedString::from("每次保存时询问位置")))
+                .checked(move || c_toggle_val.settings.get().screenshot_ask_every_time)
+                .on_change(move |v: &bool| c_toggle_set.set_screenshot_ask_every_time(*v)),
+        ));
+
+    view()
+        .gap(px(tokens::SPACE_4))
+        .child(library_panel)
+        .child(screenshot_panel)
+}
+
+fn build_settings_folder_row(ctrl: VetraController, idx: usize, folder: String) -> impl IntoElement {
+    let remove_path = folder.clone();
+    let remove_id = FOLDER_REMOVE_IDS[idx.min(FOLDER_REMOVE_IDS.len() - 1)];
+
+    view()
+        .flex_row()
+        .items_center()
+        .gap(px(tokens::SPACE_3))
+        .pl(px(tokens::SPACE_3))
+        .pr(px(tokens::SPACE_2))
+        .py(px(tokens::SPACE_2))
+        .rounded(px(ui::RADIUS_LG))
+        .bg(ui::glass_inset_bg())
+        .border(px(tokens::BORDER))
+        .border_color(ui::glass_hairline())
+        .child(
+            view()
+                .flex_shrink_0()
+                .text_color(tokens::secondary)
+                .child(om::icon(IconName::Folder).size(14.0)),
+        )
+        .child(
+            text(folder)
+                .flex_1()
+                .min_w(px(0.0))
+                .truncate()
+                .font_family(tokens::font_mono)
+                .text_size(px(tokens::TEXT_SM))
+                .text_color(tokens::foreground),
+        )
+        .child(ui::action_button(
+            "移除",
+            Some(remove_id),
+            ui::ActionButtonVariant::Secondary,
+            ui::ActionIconHover::Tilt,
+            media_svg(MediaGlyph::Trash2, 14.0),
+            || false,
+            move || ctrl.remove_library_folder(&remove_path),
+        ))
+}
+
+fn build_settings_appearance(ctrl: VetraController) -> impl IntoElement {
+    ui::glass_panel("应用主题")
+        .child(om::caption(
+            "遵循黑白双舞台液态玻璃规范；选择「跟随系统」将实时同步 Omarchy 当前主题的深浅模式。",
+        ))
+        .child(
+            view()
+                .flex_row()
+                .gap(px(tokens::SPACE_3))
+                .pt(px(tokens::SPACE_1))
+                .child(theme_option_card(
+                    ctrl.clone(),
+                    settings::AppTheme::System,
+                    MediaGlyph::Monitor,
+                    "跟随系统",
+                    "同步 Omarchy 深浅",
+                    "settings-theme-system",
+                ))
+                .child(theme_option_card(
+                    ctrl.clone(),
+                    settings::AppTheme::Dark,
+                    MediaGlyph::Moon,
+                    "深色",
+                    "深黑 #050608 舞台",
+                    "settings-theme-dark",
+                ))
+                .child(theme_option_card(
+                    ctrl,
+                    settings::AppTheme::Light,
+                    MediaGlyph::Sun,
+                    "浅色",
+                    "冷白 #F8F9FB 舞台",
+                    "settings-theme-light",
+                )),
+        )
+}
+
+fn theme_option_card(
+    ctrl: VetraController,
+    theme: settings::AppTheme,
+    glyph: MediaGlyph,
+    title: &'static str,
+    subtitle: &'static str,
+    test_id: &'static str,
+) -> impl IntoElement {
+    let c_active = ctrl.clone();
+    let active = computed(move || c_active.settings.get().theme == theme);
+
+    nsh_base::button()
+        .test_id(test_id)
+        .selected(move || active.get())
+        .accessibility_label(Some(SharedString::from(title)))
+        .on_press(move || ctrl.set_app_theme(theme))
+        .flex_1()
+        .min_w(px(0.0))
+        .rounded(px(ui::RADIUS_XL))
+        .border(px(tokens::BORDER))
+        .border_color(ui::glass_border())
+        .bg(ui::glass_subtle_bg())
+        .cursor_pointer()
+        .transition()
+        .style_with(move |s| ui::apply_spring_ease(s, ui::spring_snappy()))
+        .hover(|s| {
+            s.bg(ui::control_hover_bg())
+                .border_color(ui::glass_border_strong())
+        })
+        .active(|s| s.bg(ui::control_pressed_bg()).scale(0.97))
+        .focus_visible(|s| {
+            s.outline(px(tokens::FOCUS_BORDER))
+                .outline_color(ui::glass_accent())
+                .border_color(ui::glass_focus_border())
+        })
+        .selected_style(|s| {
+            s.bg(ui::control_active_bg())
+                .border_color(ui::glass_focus_border())
+                .shadow(ui::glass_pill_shadow())
+        })
+        .child(
+            view()
+                .w_full()
+                .flex_1()
+                .items_center()
+                .gap(px(tokens::SPACE_2))
+                .px(px(tokens::SPACE_3))
+                .py(px(tokens::SPACE_4))
+                .child(
+                    view()
+                        .text_color(move || {
+                            if active.get() {
+                                ui::glass_accent()
+                            } else {
+                                tokens::secondary()
+                            }
+                        })
+                        .child(media_svg(glyph, 22.0)),
+                )
+                .child(
+                    text(title)
+                        .text_size(px(tokens::TEXT_MD))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(tokens::bright),
+                )
+                .child(
+                    text(subtitle)
+                        .text_size(px(tokens::TEXT_XS))
+                        .text_color(tokens::secondary),
+                ),
+        )
+}
+
+fn build_settings_shortcuts() -> impl IntoElement {
+    let shortcuts: &[(&str, &str)] = &[
+        ("打开视频", "mod-o"),
+        ("添加文件夹", "mod-shift-o"),
+        ("播放 / 暂停", "space"),
+        ("播放 / 暂停（备用）", "k"),
+        ("后退 / 前进 5 秒", "left"),
+        ("调节音量", "up"),
+        ("静音切换", "m"),
+        ("视频截图", "s"),
+        ("全屏切换", "f"),
+        ("退出全屏 / 返回视频库", "esc"),
+    ];
+
+    ui::glass_panel("键盘快捷键").children(shortcuts.iter().map(|&(label, chord)| {
+        view()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .py(px(tokens::SPACE_1))
+            .child(om::body(label))
+            .child(ui::shortcut(chord))
+    }))
+}
+
+fn build_settings_advanced(ctrl: VetraController) -> impl IntoElement {
+    let data_dir_display = ctrl.data_dir.display().to_string();
+    let c_clear = ctrl.clone();
+    let c_reset = ctrl;
+
+    view()
+        .gap(px(tokens::SPACE_4))
+        .child(
+            ui::glass_panel("播放与隐私")
+                .child(om::body(
+                    "播放进度每 5 秒及退出时原子保存；下次打开自动续播。视频文件始终保留在原位置。",
+                ))
+                .child(om::caption(
+                    "纯 Rust NSH 液态玻璃界面 · libmpv 双实例（主播放 + 独立抢占式取帧）",
+                ))
+                .child(
+                    om::code(format!("状态目录：{data_dir_display}"))
+                        .rounded(px(ui::RADIUS_MD))
+                        .px(px(tokens::SPACE_2))
+                        .py(px(2.0)),
+                ),
+        )
+        .child(
+            ui::glass_panel("维护与重置")
+                .child(ui::settings_row(
+                    "清理缩略图缓存",
+                    "删除已缓存的视频封面缩略图，下次浏览媒体库时自动重新生成。",
+                    ui::action_button(
+                        "清理缓存",
+                        Some("settings-clear-thumbs"),
+                        ui::ActionButtonVariant::Secondary,
+                        ui::ActionIconHover::Tilt,
+                        media_svg(MediaGlyph::Trash2, 14.0),
+                        || false,
+                        move || c_clear.clear_thumbnail_cache(),
+                    ),
+                ))
+                .child(ui::settings_row(
+                    "恢复默认设置",
+                    "将主题、媒体库位置与截图保存设置重置为默认值（不会删除已导入的视频或磁盘文件）。",
+                    ui::action_button(
+                        "恢复默认",
+                        Some("settings-reset-settings"),
+                        ui::ActionButtonVariant::Secondary,
+                        ui::ActionIconHover::Spin,
+                        media_svg(MediaGlyph::RotateCcw, 14.0),
+                        || false,
+                        move || c_reset.reset_settings(),
+                    ),
+                )),
+        )
+        .child(om::caption(concat!(
+            "Vetra ",
+            env!("CARGO_PKG_VERSION"),
+            " · 把时间留给好故事。"
+        )))
 }

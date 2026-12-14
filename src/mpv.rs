@@ -26,6 +26,7 @@ const MPV_EVENT_END_FILE: c_int = 7;
 const MPV_EVENT_FILE_LOADED: c_int = 8;
 const MPV_EVENT_SEEK: c_int = 20;
 const MPV_EVENT_PLAYBACK_RESTART: c_int = 21;
+const MPV_END_FILE_REASON_EOF: c_int = 0;
 const MPV_END_FILE_REASON_ERROR: c_int = 4;
 
 const MPV_RENDER_PARAM_INVALID: c_int = 0;
@@ -232,9 +233,87 @@ pub struct SharedFrame {
     pub bytes: Arc<Vec<u8>>,
 }
 
+const THUMBNAIL_PRIMARY_START: &str = "start=10%";
+const THUMBNAIL_PRIMARY_FRAC: f64 = 0.10;
+const THUMBNAIL_FALLBACK_FRACS: [f64; 4] = [0.20, 0.35, 0.50, 0.05];
+
+#[derive(Clone, Copy, Debug)]
+struct ThumbnailMetrics {
+    luma_std: f32,
+    dark_ratio: f32,
+    bright_ratio: f32,
+}
+
+impl ThumbnailMetrics {
+    fn is_informative(self) -> bool {
+        self.luma_std >= 18.0 && self.dark_ratio <= 0.85 && self.bright_ratio <= 0.85
+    }
+
+    fn score(self) -> f32 {
+        let usable = (1.0 - self.dark_ratio - self.bright_ratio).clamp(0.0, 1.0);
+        self.luma_std * (0.1 + 0.9 * usable) + usable * 10.0
+    }
+}
+
 impl SharedFrame {
     pub fn to_rgba_image(&self) -> RgbaImage {
         rgbx_to_rgba_image(self.bytes.as_slice(), self.width, self.height, self.stride)
+    }
+
+    fn thumbnail_metrics(&self) -> ThumbnailMetrics {
+        let width = self.width as usize;
+        let height = self.height as usize;
+        if width == 0 || height == 0 {
+            return ThumbnailMetrics {
+                luma_std: 0.0,
+                dark_ratio: 1.0,
+                bright_ratio: 0.0,
+            };
+        }
+        let step = 4usize;
+        let bytes = self.bytes.as_slice();
+        let mut count = 0.0_f64;
+        let mut sum = 0.0_f64;
+        let mut sum_sq = 0.0_f64;
+        let mut dark = 0.0_f64;
+        let mut bright = 0.0_f64;
+
+        for y in (0..height).step_by(step) {
+            let row = y * self.stride;
+            for x in (0..width).step_by(step) {
+                let idx = row + x * 4;
+                if idx + 2 >= bytes.len() {
+                    break;
+                }
+                let y_val = 0.299 * f64::from(bytes[idx])
+                    + 0.587 * f64::from(bytes[idx + 1])
+                    + 0.114 * f64::from(bytes[idx + 2]);
+                sum += y_val;
+                sum_sq += y_val * y_val;
+                if y_val < 18.0 {
+                    dark += 1.0;
+                } else if y_val > 240.0 {
+                    bright += 1.0;
+                }
+                count += 1.0;
+            }
+        }
+
+        if count == 0.0 {
+            return ThumbnailMetrics {
+                luma_std: 0.0,
+                dark_ratio: 1.0,
+                bright_ratio: 0.0,
+            };
+        }
+
+        let mean = sum / count;
+        let variance = (sum_sq / count - mean * mean).max(0.0);
+        ThumbnailMetrics {
+            luma_std: variance.sqrt() as f32,
+            dark_ratio: (dark / count) as f32,
+            bright_ratio: (bright / count) as f32,
+        }
     }
 }
 
@@ -588,18 +667,31 @@ impl Player {
         self.open_with_pause(path, position, true)
     }
 
+    fn open_paused_at(&mut self, path: &str, start_opt: &str) -> Result<(), String> {
+        self.open_with_start_opt(path, start_opt, true)
+    }
+
     fn open_with_pause(&mut self, path: &str, position: f64, paused: bool) -> Result<(), String> {
-        let clean = validate_local_file(path)?;
         let start = if position.is_finite() && position > 0.0 {
             position
         } else {
             0.0
         };
         let start_opt = format!("start={start:.3}");
+        self.open_with_start_opt(path, &start_opt, paused)
+    }
+
+    fn open_with_start_opt(
+        &mut self,
+        path: &str,
+        start_opt: &str,
+        paused: bool,
+    ) -> Result<(), String> {
+        let clean = validate_local_file(path)?;
         if paused {
             self.set("pause", "yes")?;
         }
-        self.command(&["loadfile", &clean, "replace", "-1", &start_opt])?;
+        self.command(&["loadfile", &clean, "replace", "-1", start_opt])?;
         self.state = State {
             volume: self.state.volume,
             speed: self.state.speed,
@@ -1414,8 +1506,12 @@ fn decode_one(
         .map_err(DecodeError::Media)?;
     drain_events(&dec.player);
 
-    let mut loaded = dec.loaded_file.as_ref() == Some(&identity);
-    let mut saw_seek = !loaded;
+    if req.kind == RequestKind::Thumbnail {
+        return decode_thumbnail(dec, req, wake, check_interrupt, identity, width, height);
+    }
+
+    let loaded = dec.loaded_file.as_ref() == Some(&identity);
+    let saw_seek = !loaded;
     if loaded {
         let seek_mode = match req.kind {
             RequestKind::Presample => "absolute+keyframes",
@@ -1432,6 +1528,162 @@ fn decode_one(
             .map_err(DecodeError::Media)?;
     }
 
+    wait_and_render_frame(
+        dec,
+        req,
+        wake,
+        check_interrupt,
+        &identity,
+        width,
+        height,
+        loaded,
+        saw_seek,
+    )?
+    .ok_or_else(|| DecodeError::Media("无法读取视频画面".into()))
+}
+
+fn clamp_thumbnail_target(duration: f64, frac: f64) -> f64 {
+    if !duration.is_finite() || duration <= 0.0 {
+        return 0.0;
+    }
+    let max_pos = (duration - 0.05).max(0.0);
+    (duration * frac).clamp(0.0, max_pos)
+}
+
+fn decode_thumbnail(
+    dec: &mut ActiveDecoder,
+    req: &DecodeRequest,
+    wake: &Arc<WakeSignal>,
+    check_interrupt: &impl Fn(&DecodeRequest) -> Result<(), DecodeError>,
+    identity: FileIdentity,
+    width: u32,
+    height: u32,
+) -> Result<PreviewFrame, DecodeError> {
+    let already_loaded = dec.loaded_file.as_ref() == Some(&identity);
+    let first = if already_loaded {
+        let duration = dec.player.number(c"duration");
+        let target = clamp_thumbnail_target(duration, THUMBNAIL_PRIMARY_FRAC);
+        let target_arg = format!("{target:.3}");
+        dec.player
+            .command(&["seek", &target_arg, "absolute+exact"])
+            .map_err(DecodeError::Media)?;
+        wait_and_render_frame(
+            dec,
+            req,
+            wake,
+            check_interrupt,
+            &identity,
+            width,
+            height,
+            true,
+            false,
+        )?
+    } else {
+        dec.loaded_file = None;
+        dec.player
+            .open_paused_at(&req.path, THUMBNAIL_PRIMARY_START)
+            .map_err(DecodeError::Media)?;
+        match wait_and_render_frame(
+            dec,
+            req,
+            wake,
+            check_interrupt,
+            &identity,
+            width,
+            height,
+            false,
+            true,
+        )? {
+            Some(frame) => Some(frame),
+            None => {
+                drain_events(&dec.player);
+                dec.loaded_file = None;
+                dec.player
+                    .open_paused(&req.path, 0.0)
+                    .map_err(DecodeError::Media)?;
+                wait_and_render_frame(
+                    dec,
+                    req,
+                    wake,
+                    check_interrupt,
+                    &identity,
+                    width,
+                    height,
+                    false,
+                    true,
+                )?
+            }
+        }
+    };
+
+    let first = first.ok_or_else(|| DecodeError::Media("无法读取视频画面".into()))?;
+    let first_metrics = first.frame.thumbnail_metrics();
+    if first_metrics.is_informative() {
+        return Ok(first);
+    }
+
+    let duration = dec.player.number(c"duration");
+    if !duration.is_finite() || duration <= 0.2 {
+        return Ok(first);
+    }
+
+    let mut tried = Vec::with_capacity(THUMBNAIL_FALLBACK_FRACS.len() + 1);
+    tried.push(first.actual_second);
+    let mut best = first;
+    let mut best_score = first_metrics.score();
+
+    for frac in THUMBNAIL_FALLBACK_FRACS {
+        let target = clamp_thumbnail_target(duration, frac);
+        if tried.iter().any(|&sec| (sec - target).abs() < 0.05) {
+            continue;
+        }
+        tried.push(target);
+        drain_events(&dec.player);
+        let target_arg = format!("{target:.3}");
+        dec.player
+            .command(&["seek", &target_arg, "absolute+exact"])
+            .map_err(DecodeError::Media)?;
+        let Some(candidate) = wait_and_render_frame(
+            dec,
+            req,
+            wake,
+            check_interrupt,
+            &identity,
+            width,
+            height,
+            true,
+            false,
+        )?
+        else {
+            break;
+        };
+        tried.push(candidate.actual_second);
+        let metrics = candidate.frame.thumbnail_metrics();
+        if metrics.is_informative() {
+            return Ok(candidate);
+        }
+        let score = metrics.score();
+        if score > best_score + 1.0 {
+            best = candidate;
+            best_score = score;
+        }
+    }
+
+    Ok(best)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn wait_and_render_frame(
+    dec: &mut ActiveDecoder,
+    req: &DecodeRequest,
+    wake: &Arc<WakeSignal>,
+    check_interrupt: &impl Fn(&DecodeRequest) -> Result<(), DecodeError>,
+    identity: &FileIdentity,
+    width: u32,
+    height: u32,
+    mut loaded: bool,
+    mut saw_seek: bool,
+) -> Result<Option<PreviewFrame>, DecodeError> {
     let mut ready = false;
     loop {
         check_interrupt(req)?;
@@ -1465,22 +1717,25 @@ fn decode_one(
                         ready = true;
                     }
                 }
-                MPV_EVENT_END_FILE
-                    if !ev.data.is_null() => {
-                        let end = unsafe { *(ev.data.cast::<MpvEndFileEvent>()) };
-                        if end.error < 0 {
-                            let msg = dec
-                                .player
-                                .api
-                                .check(end.error)
-                                .err()
-                                .unwrap_or_else(|| "无法读取视频画面".into());
-                            return Err(DecodeError::Media(msg));
-                        }
-                        if end.reason == MPV_END_FILE_REASON_ERROR {
-                            return Err(DecodeError::Media("无法读取视频画面".into()));
-                        }
+                MPV_EVENT_END_FILE if !ev.data.is_null() => {
+                    let end = unsafe { *(ev.data.cast::<MpvEndFileEvent>()) };
+                    if end.error < 0 {
+                        let msg = dec
+                            .player
+                            .api
+                            .check(end.error)
+                            .err()
+                            .unwrap_or_else(|| "无法读取视频画面".into());
+                        return Err(DecodeError::Media(msg));
                     }
+                    if end.reason == MPV_END_FILE_REASON_ERROR {
+                        return Err(DecodeError::Media("无法读取视频画面".into()));
+                    }
+                    if end.reason == MPV_END_FILE_REASON_EOF {
+                        dec.loaded_file = None;
+                        return Ok(None);
+                    }
+                }
                 _ => {}
             }
         }
@@ -1508,11 +1763,11 @@ fn decode_one(
                     Ok(res) => {
                         check_interrupt(req)?;
                         let frame = res?;
-                        dec.loaded_file = Some(identity);
-                        return Ok(PreviewFrame {
+                        dec.loaded_file = Some(identity.clone());
+                        return Ok(Some(PreviewFrame {
                             frame,
                             actual_second,
-                        });
+                        }));
                     }
                     Err(mpsc::RecvTimeoutError::Timeout) => continue,
                     Err(mpsc::RecvTimeoutError::Disconnected) => return Err(DecodeError::Closed),
@@ -1967,5 +2222,152 @@ mod tests {
             p.state.position
         );
         p.close();
+    }
+
+    fn rgba_luma_stats(img: &RgbaImage) -> (f32, f32, f32) {
+        let mut count = 0.0_f64;
+        let mut sum = 0.0_f64;
+        let mut sum_sq = 0.0_f64;
+        let mut dark = 0.0_f64;
+        let mut bright = 0.0_f64;
+        for px in img.pixels() {
+            let y = 0.299 * f64::from(px[0]) + 0.587 * f64::from(px[1]) + 0.114 * f64::from(px[2]);
+            sum += y;
+            sum_sq += y * y;
+            if y < 18.0 {
+                dark += 1.0;
+            }
+            if y > 240.0 {
+                bright += 1.0;
+            }
+            count += 1.0;
+        }
+        let mean = sum / count;
+        let std = (sum_sq / count - mean * mean).max(0.0).sqrt() as f32;
+        (std, (dark / count) as f32, (bright / count) as f32)
+    }
+
+    #[test]
+    fn thumbnail_skips_black_and_white_intros_and_handles_edge_cases() {
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        let black_intro = dir.path().join("black-intro.mkv");
+        let black_intro_str = black_intro.to_str().unwrap().to_owned();
+        run_ffmpeg(&[
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=black:s=320x180:r=24:d=2.5",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=320x180:rate=24:duration=7.5",
+            "-filter_complex",
+            "[0:v][1:v]concat=n=2:v=1:a=0[v]",
+            "-map",
+            "[v]",
+            "-c:v",
+            "mpeg4",
+            "-g",
+            "250",
+            "-threads",
+            "1",
+            &black_intro_str,
+        ]);
+
+        let white_intro = dir.path().join("white-intro.mkv");
+        let white_intro_str = white_intro.to_str().unwrap().to_owned();
+        run_ffmpeg(&[
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=white:s=320x180:r=24:d=1.5",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=320x180:rate=24:duration=8.5",
+            "-filter_complex",
+            "[0:v][1:v]concat=n=2:v=1:a=0[v]",
+            "-map",
+            "[v]",
+            "-c:v",
+            "mpeg4",
+            "-threads",
+            "1",
+            &white_intro_str,
+        ]);
+
+        let single_frame = dir.path().join("single-frame.mkv");
+        let single_frame_str = single_frame.to_str().unwrap().to_owned();
+        run_ffmpeg(&[
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=320x180:rate=24",
+            "-vframes",
+            "1",
+            "-c:v",
+            "mpeg4",
+            "-threads",
+            "1",
+            &single_frame_str,
+        ]);
+
+        let all_black = dir.path().join("all-black.mkv");
+        let all_black_str = all_black.to_str().unwrap().to_owned();
+        run_ffmpeg(&[
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=black:s=320x180:r=24",
+            "-t",
+            "2",
+            "-c:v",
+            "mpeg4",
+            "-threads",
+            "1",
+            &all_black_str,
+        ]);
+
+        let decoder = Decoder::new();
+        let token = CancelToken::with_timeout(Duration::from_secs(15));
+
+        let black_cover = decoder
+            .thumbnail(&token, &black_intro_str)
+            .expect("black-intro thumbnail");
+        assert_eq!((black_cover.width(), black_cover.height()), (480, 270));
+        let (std, dark, bright) = rgba_luma_stats(&black_cover);
+        assert!(
+            std >= 18.0 && dark <= 0.85 && bright <= 0.85,
+            "black-intro cover should skip dark intro: std={std:.1}, dark={dark:.2}, bright={bright:.2}"
+        );
+
+        let white_cover = decoder
+            .thumbnail(&token, &white_intro_str)
+            .expect("white-intro thumbnail");
+        assert_eq!((white_cover.width(), white_cover.height()), (480, 270));
+        let (std, dark, bright) = rgba_luma_stats(&white_cover);
+        assert!(
+            std >= 18.0 && dark <= 0.85 && bright <= 0.85,
+            "white-intro cover should skip bright intro: std={std:.1}, dark={dark:.2}, bright={bright:.2}"
+        );
+
+        let single_cover = decoder
+            .thumbnail(&token, &single_frame_str)
+            .expect("single-frame thumbnail");
+        assert_eq!((single_cover.width(), single_cover.height()), (480, 270));
+
+        let fallback_cover = decoder
+            .thumbnail(&token, &all_black_str)
+            .expect("all-black thumbnail");
+        assert_eq!((fallback_cover.width(), fallback_cover.height()), (480, 270));
     }
 }
