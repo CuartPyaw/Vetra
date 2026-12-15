@@ -1127,19 +1127,29 @@ fn identical_library_tabs_do_not_jitter_or_remount_video_covers() {
         "returning from empty favorites to 2 cards should play in-place bounce on both cards"
     );
 
-    // Returning from Settings domain also plays in-place card bounce cleanly.
-    *card_bounce_starts.lock().unwrap() = 0;
+    // Returning from Settings domain restores the kept-alive Library in place:
+    // outer depth push animates cleanly with zero cover image remounts and no
+    // repeated per-card bounce wave.
     app.press("text:设置").expect("open settings");
     app.wait_for("text:媒体库位置").expect("settings shown");
+    app.wait(Duration::from_millis(320))
+        .expect("let library finish hiding past DEPTH_UNMOUNT_MS");
+    *image_creates.lock().unwrap() = 0;
+    *card_bounce_starts.lock().unwrap() = 0;
     app.press("text:视频库").expect("return to library from settings");
     app.wait_for("text:01-seek-preview-demo")
         .expect("library cards restored from settings");
     app.wait(Duration::from_millis(360))
-        .expect("settle mount bounce from settings");
+        .expect("settle depth return from settings");
+    assert_eq!(
+        *image_creates.lock().unwrap(),
+        0,
+        "returning from Settings to kept-alive library must not recreate cover images"
+    );
     assert_eq!(
         *card_bounce_starts.lock().unwrap(),
-        2,
-        "returning from Settings to 2 cards should play in-place bounce on both cards"
+        0,
+        "returning from Settings to kept-alive library must not replay per-card bounce"
     );
     let restored_style = app
         .screen()
@@ -1759,6 +1769,169 @@ fn settings_library_folders_startup_scan_and_remove() {
     assert!(standalone.exists(), "standalone file must remain untouched");
     let reloaded_settings = AppSettings::load(&settings_file).expect("reload settings");
     assert!(reloaded_settings.library_folders.is_empty());
+
+    set_test_config(None);
+}
+
+#[test]
+fn large_library_settings_roundtrip_preserves_scroll_syncs_mutations_and_stays_fast() {
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    let _guard = UI_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempfile::tempdir().expect("tempdir");
+    let folder_dir = tempfile::tempdir().expect("folder tempdir");
+    let folder_video = folder_dir.path().join("folder-clip.mp4");
+    fs::write(&folder_video, b"folder video").expect("write folder video");
+
+    let thumb_dir = dir.path().join("thumbnails");
+    fs::create_dir_all(&thumb_dir).expect("create thumbs dir");
+
+    let lib_path = dir.path().join("library.json");
+    let mut lib = Library::load(&lib_path).expect("load empty library");
+    let now = Utc::now();
+    for i in 0..500usize {
+        let p = dir.path().join(format!("clip-{i:04}.mp4"));
+        let item = Media {
+            path: p.to_string_lossy().into_owned(),
+            title: format!("Large Clip {i:04}"),
+            size: 100_000_000 + i as i64 * 1024,
+            modified: now - chrono::Duration::seconds(i as i64),
+            position: 0.0,
+            duration: 180.0,
+            last_played: None,
+            favorite: i % 10 == 0,
+        };
+        let key = vetra::library::thumbnail_key(&item);
+        fs::write(thumb_dir.join(format!("{key}.jpg")), b"\xff\xd8\xff\xd9")
+            .expect("seed dummy thumb");
+        lib.items.push(item);
+    }
+    lib.save().expect("seed 500-item library");
+
+    let settings_file = dir.path().join("settings.json");
+    let mut settings = AppSettings::load(&settings_file).expect("load settings");
+    let (_canon, added) = settings
+        .add_library_folder(folder_dir.path())
+        .expect("add library folder");
+    assert!(added);
+    settings.save().expect("seed settings");
+
+    let mut app = start_headless(empty_launch(dir.path()));
+    app.wait_for("text:501 个本地视频")
+        .expect("500 seeded + 1 folder video loaded");
+    app.set_viewport(size(px(1240.0), px(720.0)))
+        .expect("set viewport");
+
+    // 1. Virtualization sanity: leading cards are mounted while far-offscreen cards are not.
+    assert!(
+        app.shows("Large Clip 0000"),
+        "leading virtualized card should be visible"
+    );
+    assert!(
+        !app.shows("Large Clip 0499"),
+        "far-offscreen card 0499 must not be mounted upfront in virtual_list"
+    );
+
+    // 2. Scroll down so back-to-top appears and leading clip scrolls out of view.
+    app.scroll("id:library-scroll", px(900.0))
+        .expect("scroll 500-item library down");
+    app.wait_for("id:back-to-top")
+        .expect("back-to-top visible after scrolling down");
+
+    let recording = Arc::new(AtomicBool::new(false));
+    let image_creates = Arc::new(Mutex::new(0usize));
+    let total_creates = Arc::new(Mutex::new(0usize));
+    let rec_cb = Arc::clone(&recording);
+    let img_cb = Arc::clone(&image_creates);
+    let tot_cb = Arc::clone(&total_creates);
+    app.observe(move |_step, batch| {
+        if !rec_cb.load(Ordering::Relaxed) {
+            return;
+        }
+        for item in &batch.items {
+            if let nsh_core::MountItem::Create { kind, .. } = item {
+                *tot_cb.lock().unwrap() += 1;
+                if matches!(kind, nsh_core::ViewKind::Image) {
+                    *img_cb.lock().unwrap() += 1;
+                }
+            }
+        }
+    });
+
+    // 3. Switch to Settings, let Library finish hiding (> 240ms), then return warm.
+    app.press("text:设置").expect("open settings");
+    app.wait_for("text:媒体库位置").expect("settings visible");
+    app.wait(Duration::from_millis(320))
+        .expect("wait for keep-alive library to hide");
+
+    *image_creates.lock().unwrap() = 0;
+    *total_creates.lock().unwrap() = 0;
+    recording.store(true, Ordering::Relaxed);
+    app.press("text:视频库").expect("return to 501-item library");
+    recording.store(false, Ordering::Relaxed);
+
+    app.wait_for("id:library-header")
+        .expect("library restored");
+    app.wait(Duration::from_millis(320))
+        .expect("settle return depth push");
+
+    let recreated_images = *image_creates.lock().unwrap();
+    let recreated_views = *total_creates.lock().unwrap();
+    assert_eq!(
+        recreated_images, 0,
+        "warm return from Settings must not recreate virtualized cover images"
+    );
+    assert!(
+        recreated_views < 60,
+        "warm return from Settings into a 501-video library must stay O(1) (got {recreated_views} created views)"
+    );
+    assert!(
+        app.screen().matches("id:back-to-top").unwrap(),
+        "returning from Settings must preserve the user's scrolled position"
+    );
+
+    // 4. Re-clicking Settings while on Settings must NOT reset the hidden Library's scroll position.
+    app.press("text:设置").expect("open settings again");
+    app.wait_for("text:媒体库位置").expect("settings shown");
+    app.press("text:设置").expect("re-click active settings");
+
+    // 5. Mutate folder list, theme, and thumbnail cache from Settings while Library stays kept alive.
+    app.press("id:settings-remove-folder-0")
+        .expect("remove configured folder");
+    app.wait_for("text:500 个本地视频")
+        .expect("sidebar reflects removed folder");
+
+    app.press("id:settings-tab-appearance")
+        .expect("open appearance tab");
+    app.press("text:浅色").expect("switch to light theme");
+    wait_for_file_contains(&mut app, &settings_file, "\"theme\": \"light\"");
+
+    app.press("id:settings-tab-advanced")
+        .expect("open advanced tab");
+    app.press("id:settings-clear-thumbs")
+        .expect("clear thumbnail cache");
+    app.wait_for("text:已清理缩略图缓存")
+        .expect("cache cleared toast");
+    let remaining_thumbs = fs::read_dir(&thumb_dir)
+        .expect("read thumbs dir")
+        .filter_map(Result::ok)
+        .count();
+    assert_eq!(remaining_thumbs, 0, "disk thumbnail cache should be empty");
+
+    // 6. Return to Library and verify all mutations synced cleanly with zero stale state.
+    app.press("text:视频库")
+        .expect("return to library after settings mutations");
+    app.wait_for("text:全部视频").expect("library visible");
+    app.wait(Duration::from_millis(320))
+        .expect("settle return after mutations");
+    assert!(app.shows("500 个本地视频"));
+    assert!(
+        app.screen().matches("id:back-to-top").unwrap(),
+        "scroll position remains preserved across Settings mutations and Settings re-click"
+    );
 
     set_test_config(None);
 }

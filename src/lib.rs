@@ -18,7 +18,11 @@ use library::{Media, clock, thumbnail_key};
 use nsh_core::{
     RevealOptions, ScrollAlignment,
     desktop::WindowMode,
-    element::desktop::{current_window, window as app_window},
+    element::{
+        ListLayout, Position,
+        desktop::{current_window, window as app_window},
+        virtual_list,
+    },
     prelude::*,
 };
 use nsh_omarchy::{self as om, IconName, SelectItem, SliderValue, tokens};
@@ -160,7 +164,8 @@ fn build_window_content(cfg: state::LaunchConfig) -> impl IntoElement {
         ctrl_mini_open.current.get().is_some()
             && ctrl_mini_open.page.get().as_ref() != "正在播放"
     });
-    let domain_enter_dir = stored(None::<ui::DepthDirection>);
+    let ctrl_main_keep = ctrl_main.clone();
+    let ctrl_main_other = ctrl_main.clone();
 
     view()
         .relative()
@@ -192,28 +197,25 @@ fn build_window_content(cfg: state::LaunchConfig) -> impl IntoElement {
                         .flex_1()
                         .min_w(px(0.0))
                         .min_h(px(0.0))
-                        .child(ui::depth_page_stage(
+                        .child(ui::depth_page_stage_keep_alive(
                             move || MainDomain::from_page(ctrl_domain_key.page.get().as_ref()),
+                            MainDomain::Library,
                             move |prev, next| {
-                                let dir = if next.order() >= prev.order() {
+                                if next.order() >= prev.order() {
                                     ui::DepthDirection::Forward
                                 } else {
                                     ui::DepthDirection::Backward
-                                };
-                                domain_enter_dir.replace(Some(dir));
-                                dir
+                                }
                             },
+                            move || build_library_view(ctrl_main_keep.clone()).into_element(),
                             move |domain| match domain {
                                 MainDomain::Player => {
-                                    build_player_view(ctrl_main.clone()).into_element()
+                                    build_player_view(ctrl_main_other.clone()).into_element()
                                 }
                                 MainDomain::Settings => {
-                                    build_settings_view(ctrl_main.clone()).into_element()
+                                    build_settings_view(ctrl_main_other.clone()).into_element()
                                 }
-                                MainDomain::Library => {
-                                    let enter_dir = domain_enter_dir.replace(None);
-                                    build_library_view(ctrl_main.clone(), enter_dir).into_element()
-                                }
+                                MainDomain::Library => view().into_element(),
                             },
                         ))
                         .child(ui::vertical_reveal_slide(mini_open, move || {
@@ -454,10 +456,7 @@ struct CardMotionCtx {
     total: usize,
 }
 
-fn build_library_view(
-    ctrl: VetraController,
-    initial_enter_dir: Option<ui::DepthDirection>,
-) -> impl IntoElement {
+fn build_library_view(ctrl: VetraController) -> impl IntoElement {
     let query_sig = ctrl.query;
     let ctrl_tab = ctrl.clone();
     let ctrl_open = ctrl.clone();
@@ -468,7 +467,7 @@ fn build_library_view(
     let initial_tab =
         LibraryTab::from_page(ctrl.page.get_untracked().as_ref()).unwrap_or(LibraryTab::All);
     let active_tab = signal(initial_tab);
-    let grid_stage_key = signal((0u64, initial_tab, initial_enter_dir));
+    let grid_stage_key = signal((0u64, initial_tab, None::<ui::DepthDirection>));
     let card_stagger_pulse = signal((0u64, ui::DepthDirection::Forward));
     let header_scrolled = signal(false);
     let busy_open = computed(move || ctrl_busy.busy.get());
@@ -711,11 +710,9 @@ fn build_library_view(
                                             om::icon(IconName::Pencil).size(14.0),
                                             move || {
                                                 c_manage_dis.busy.get()
-                                                    || c_manage_dis
-                                                        .filtered_items_for(
-                                                            active_tab.get().page_name(),
-                                                        )
-                                                        .is_empty()
+                                                    || !c_manage_dis.has_filtered_items_for(
+                                                        active_tab.get().page_name(),
+                                                    )
                                             },
                                             move || c_manage_act.enter_manage_mode(),
                                         ))
@@ -835,7 +832,21 @@ fn build_library_tab_content(
 
     let scroll_ref = element_ref();
     let tab_scrolled = signal(false);
-    ui::bind_scroll_to_top(scroll_ref, ctrl.scroll_top_tick);
+    let show_top = signal(false);
+
+    // Only scroll the library to top when the active sidebar re-click targets a Library tab
+    // and this slot is the live epoch (so re-clicking Settings preserves the hidden library's offset).
+    let seen_scroll_tick = stored(untracked(|| ctrl.scroll_top_tick.get()));
+    let ctrl_scroll_tick = ctrl.clone();
+    effect(move || {
+        let current = ctrl_scroll_tick.scroll_top_tick.get();
+        if seen_scroll_tick.replace(current) != current
+            && grid_stage_key.get_untracked().0 == epoch
+            && LibraryTab::from_page(ctrl_scroll_tick.page.get_untracked().as_ref()).is_some()
+        {
+            ui::scroll_to_top(scroll_ref);
+        }
+    });
 
     effect(move || {
         let is_scrolled = tab_scrolled.get();
@@ -847,13 +858,22 @@ fn build_library_tab_content(
     });
 
     let last_query = stored(untracked(|| ctrl_q_scroll.query.get()));
+    let items_initialized = stored(false);
     effect(move || {
         let next = ctrl_q_scroll.query.get();
         if last_query.with(|prev| *prev != next) {
             last_query.replace(next);
+            pending_mount_stagger.replace(None);
             if grid_stage_key.get_untracked().0 == epoch {
                 ui::scroll_to_top(scroll_ref);
             }
+        }
+    });
+    let ctrl_items_stagger = ctrl.clone();
+    effect(move || {
+        ctrl_items_stagger.items.with(|_| {});
+        if items_initialized.replace(true) {
+            pending_mount_stagger.replace(None);
         }
     });
 
@@ -865,99 +885,115 @@ fn build_library_tab_content(
         }
     };
 
-    ui::smooth_scroll_with_back_to_top_tracking(
-        scroll_ref,
-        Some("library-scroll"),
-        tab_scrolled,
-        view()
-            .px(px(tokens::SPACE_6))
-            .pt(px(tokens::SPACE_3))
-            .pb(px(tokens::SPACE_4))
-            .gap(px(tokens::SPACE_4))
-            .child(
-                view()
-                    .relative()
-                    .overflow_hidden()
-                    // Invisible sizer reserves exact native height of section title + count badge.
-                    .child(
-                        view()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(tokens::SPACE_2))
-                            .invisible()
-                            .pointer_events(PointerEvents::None)
-                            .accessibility_elements_hidden(true)
-                            .child(om::title(" "))
-                            .child(
-                                om::badge("0")
+    let section_header = view()
+        .pt(px(tokens::SPACE_3))
+        .pb(px(tokens::SPACE_4))
+        .child(
+            view()
+                .relative()
+                .overflow_hidden()
+                // Invisible sizer reserves exact native height of section title + count badge.
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(tokens::SPACE_2))
+                        .invisible()
+                        .pointer_events(PointerEvents::None)
+                        .accessibility_elements_hidden(true)
+                        .child(om::title(" "))
+                        .child(
+                            om::badge("0")
+                                .outline(true)
+                                .rounded(px(ui::RADIUS_FULL))
+                                .px(px(tokens::SPACE_2))
+                                .self_center(),
+                        ),
+                )
+                .child(
+                    view().absolute().inset_0().child(ui::depth_page_stage(
+                        move || slot_tab.get(),
+                        section_direction,
+                        move |tab| {
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(tokens::SPACE_2))
+                                .child(om::title(tab.section_title()))
+                                .child(
+                                    om::badge(move || {
+                                        SharedString::from(format!(
+                                            "{}",
+                                            visible_items.with(Vec::len)
+                                        ))
+                                    })
                                     .outline(true)
                                     .rounded(px(ui::RADIUS_FULL))
                                     .px(px(tokens::SPACE_2))
+                                    .font_family(tokens::font_mono)
+                                    .tabular_nums()
                                     .self_center(),
-                            ),
-                    )
-                    .child(
-                        view().absolute().inset_0().child(ui::depth_page_stage(
-                            move || slot_tab.get(),
-                            section_direction,
-                            move |tab| {
-                                view()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(px(tokens::SPACE_2))
-                                    .child(om::title(tab.section_title()))
-                                    .child(
-                                        om::badge(move || {
-                                            SharedString::from(format!(
-                                                "{}",
-                                                visible_items.with(Vec::len)
-                                            ))
-                                        })
-                                        .outline(true)
-                                        .rounded(px(ui::RADIUS_FULL))
-                                        .px(px(tokens::SPACE_2))
-                                        .font_family(tokens::font_mono)
-                                        .tabular_nums()
-                                        .self_center(),
-                                    )
-                            },
-                        )),
-                    ),
-            )
-            .child(dynamic(move || {
-                let items = visible_items.get();
-                // Consume the one-shot navigation mount stagger so in-tab updates
-                // (search typing, favoriting, playback progress) never replay card entry.
-                let mount_dir = pending_mount_stagger.replace(None);
-                if items.is_empty() {
-                    let empty_tab = untracked(|| slot_tab.get());
-                    build_empty_library(ctrl_grid.clone(), empty_tab).into_element()
-                } else {
-                    let c = ctrl_grid.clone();
-                    let total = items.len();
-                    view()
-                        .flex_row()
-                        .flex_wrap()
-                        .gap(px(tokens::SPACE_4))
-                        .p(px(2.0))
-                        .children(items.into_iter().enumerate().map(move |(index, item)| {
-                            build_media_card(
-                                c.clone(),
-                                item,
-                                CardMotionCtx {
-                                    epoch,
-                                    grid_stage_key,
-                                    stagger_pulse: card_stagger_pulse,
-                                    mount_dir,
-                                    index,
-                                    total,
-                                },
-                            )
-                        }))
-                        .into_element()
-                }
-            })),
-    )
+                                )
+                        },
+                    )),
+                ),
+        );
+
+    let cols = signal(4usize);
+    let stagger_played_mask = stored(0u8);
+    let ctrl_row = ctrl_grid.clone();
+    let ctrl_empty = ctrl_grid.clone();
+    let row_count = computed(move || {
+        let n = visible_items.with(Vec::len);
+        let c = cols.get().max(1);
+        n.div_ceil(c)
+    });
+
+    let list = virtual_list(move || row_count.get(), move |at| {
+        build_virtual_media_row(
+            ctrl_row.clone(),
+            visible_items,
+            cols,
+            at,
+            epoch,
+            grid_stage_key,
+            card_stagger_pulse,
+            pending_mount_stagger,
+            stagger_played_mask,
+        )
+    })
+    .test_id("library-scroll")
+    .element_ref(&scroll_ref)
+    .smooth_wheel(true)
+    .estimated_item_size(px(214.0))
+    .row_gap(px(tokens::SPACE_4))
+    .content_padding_x(px(tokens::SPACE_6))
+    .content_padding_bottom(px(tokens::SPACE_4))
+    .header(section_header)
+    .empty(dynamic(move || {
+        let empty_tab = slot_tab.get();
+        build_empty_library(ctrl_empty.clone(), empty_tab).into_element()
+    }))
+    .flex_1()
+    .min_h(px(0.0))
+    .event_throttle(32.0)
+    .on_layout(move |bounds: &Bounds<Points>| {
+        if bounds.size.width.0 <= 1.0 {
+            return;
+        }
+        let inner = (bounds.size.width.0 - tokens::SPACE_6 * 2.0).max(232.0);
+        let next_cols = ((inner + tokens::SPACE_4) / (232.0 + tokens::SPACE_4))
+            .floor()
+            .max(1.0) as usize;
+        if cols.get_untracked() != next_cols {
+            cols.set(next_cols);
+        }
+    })
+    .on_scroll(move |e: &ScrollEvent| {
+        ui::track_scroll_offset(e.offset.y.0, show_top, Some(tab_scrolled));
+    });
+
+    ui::scroll_overlay_with_back_to_top(scroll_ref, show_top, list)
 }
 
 fn build_empty_library(ctrl: VetraController, tab: LibraryTab) -> impl IntoElement {
@@ -1070,24 +1106,29 @@ fn build_media_card(
         format!("{ext} · {:.1} MB", item.size as f64 / 1_000_000.0)
     };
 
-    let card_motion = motion();
-    if let Some(dir) = motion_ctx.mount_dir {
-        ui::play_card_stagger(card_motion, motion_ctx.index, motion_ctx.total, dir);
-    }
-    let last_pulse = stored(untracked(|| motion_ctx.stagger_pulse.get().0));
-    effect(move || {
-        let (pulse, dir) = motion_ctx.stagger_pulse.get();
-        if last_pulse.replace(pulse) != pulse
-            && motion_ctx.grid_stage_key.get_untracked().0 == motion_ctx.epoch
-        {
-            ui::play_card_stagger(card_motion, motion_ctx.index, motion_ctx.total, dir);
+    let can_stagger = motion_ctx.index < ui::MAX_STAGGER_CARDS;
+    let card_motion = can_stagger.then(motion);
+    if let Some(m) = card_motion {
+        if let Some(dir) = motion_ctx.mount_dir {
+            ui::play_card_stagger(m, motion_ctx.index, motion_ctx.total, dir);
         }
-    });
-    cleanup(move || {
-        card_motion.stop();
-    });
+        let last_pulse = stored(untracked(|| motion_ctx.stagger_pulse.get().0));
+        effect(move || {
+            let (pulse, dir) = motion_ctx.stagger_pulse.get();
+            if last_pulse.replace(pulse) != pulse
+                && motion_ctx.grid_stage_key.get_untracked().0 == motion_ctx.epoch
+            {
+                ui::play_card_stagger(m, motion_ctx.index, motion_ctx.total, dir);
+            }
+        });
+        cleanup(move || {
+            m.stop();
+        });
+    }
 
     let c_thumb = ctrl.clone();
+    let c_thumb_req = ctrl.clone();
+    let item_for_thumb = item.clone();
     let c_play = ctrl.clone();
     let c_sel_body = ctrl.clone();
     let c_fav = ctrl.clone();
@@ -1097,14 +1138,21 @@ fn build_media_card(
     let c_selected = ctrl.clone();
     let manage_mode = ctrl.manage_mode;
 
+    let thumb_memo = computed(move || c_thumb.thumbs.with(|m| m.get(&key).cloned()));
+    effect(move || {
+        let page = c_thumb_req.page.get();
+        if LibraryTab::from_page(page.as_ref()).is_some() && thumb_memo.get().is_none() {
+            c_thumb_req.ensure_thumbnail(&item_for_thumb);
+        }
+    });
+
     let is_playing = computed(move || {
         c_playing.current.get().as_deref() == Some(path_playing_sig.as_str())
     });
     let is_selected = computed(move || c_selected.selected_paths.get().contains(&path_selected_sig));
 
-    view().bind_motion(&card_motion).child(
-        view()
-            .w(px(232.0))
+    let card_body = view()
+        .w(px(232.0))
         .rounded(px(ui::RADIUS_XL))
         .bg(ui::glass_card_bg())
         .bg_linear(deg(158.0))
@@ -1164,7 +1212,7 @@ fn build_media_card(
                     }
                 })
                 .child(dynamic(move || {
-                    if let Some(uri) = c_thumb.thumbs.get().get(&key).cloned() {
+                    if let Some(uri) = thumb_memo.get() {
                         image(uri)
                             .w_full()
                             .h_full()
@@ -1288,8 +1336,76 @@ fn build_media_card(
                             move || c_del.remove_from_library(&path_del),
                         )),
                 ),
-        ),
-    )
+        );
+
+    if let Some(m) = card_motion {
+        view().bind_motion(&m).child(card_body)
+    } else {
+        card_body
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_virtual_media_row(
+    ctrl: VetraController,
+    visible_items: Memo<Vec<Media>>,
+    cols: Signal<usize>,
+    at: Position,
+    epoch: u64,
+    grid_stage_key: Signal<LibraryGridStageKey>,
+    stagger_pulse: Signal<(u64, ui::DepthDirection)>,
+    pending_mount_stagger: Stored<Option<ui::DepthDirection>>,
+    stagger_played_mask: Stored<u8>,
+) -> impl IntoElement {
+    dynamic(move || {
+        let row_idx = at.index();
+        let c_count = cols.get().max(1);
+        let start = row_idx * c_count;
+        let (total, row_items): (usize, Vec<Media>) = visible_items.with(|v| {
+            let total = v.len();
+            if start >= total {
+                (total, Vec::new())
+            } else {
+                let end = (start + c_count).min(total);
+                (total, v[start..end].to_vec())
+            }
+        });
+        let mount_dir = pending_mount_stagger.with(|d| *d);
+        let c = ctrl.clone();
+        view()
+            .flex_row()
+            .gap(px(tokens::SPACE_4))
+            .p(px(2.0))
+            .children(row_items.into_iter().enumerate().map(move |(offset, item)| {
+                let index = start + offset;
+                let card_mount_dir = if index < ui::MAX_STAGGER_CARDS {
+                    mount_dir.and_then(|dir| {
+                        let bit = 1u8 << index;
+                        let mask = stagger_played_mask.get();
+                        if (mask & bit) != 0 {
+                            None
+                        } else {
+                            stagger_played_mask.replace(mask | bit);
+                            Some(dir)
+                        }
+                    })
+                } else {
+                    None
+                };
+                build_media_card(
+                    c.clone(),
+                    item,
+                    CardMotionCtx {
+                        epoch,
+                        grid_stage_key,
+                        stagger_pulse,
+                        mount_dir: card_mount_dir,
+                        index,
+                        total,
+                    },
+                )
+            }))
+    })
 }
 
 fn card_icon_button(

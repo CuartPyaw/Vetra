@@ -536,8 +536,8 @@ impl VetraController {
         for item in &items {
             let key = thumbnail_key(item);
             let path = thumb_dir.join(format!("{key}.jpg"));
-            if let Ok(bytes) = fs::read(&path) {
-                loaded.insert(key, jpeg_data_uri(&bytes));
+            if path.is_file() {
+                loaded.insert(key, SharedString::from(path.to_string_lossy().into_owned()));
             }
         }
         if !loaded.is_empty() {
@@ -564,8 +564,10 @@ impl VetraController {
             let result: Result<Option<SharedString>, DecodeError> = blocking(move || {
                 limiter.acquire();
                 let out = (|| {
-                    if let Ok(existing) = fs::read(&disk_path) {
-                        return Ok(Some(jpeg_data_uri(&existing)));
+                    if disk_path.is_file() {
+                        return Ok(Some(SharedString::from(
+                            disk_path.to_string_lossy().into_owned(),
+                        )));
                     }
                     let Some(decoder) = decoder else {
                         return Ok(None);
@@ -577,7 +579,9 @@ impl VetraController {
                     let frame = decoder.thumbnail(&token, &media_path)?;
                     let bytes = encode_jpeg_bytes(&frame, 85).map_err(DecodeError::Media)?;
                     let _ = fs::write(&disk_path, &bytes);
-                    Ok(Some(jpeg_data_uri(&bytes)))
+                    Ok(Some(SharedString::from(
+                        disk_path.to_string_lossy().into_owned(),
+                    )))
                 })();
                 limiter.release();
                 out
@@ -710,31 +714,37 @@ impl VetraController {
 
     pub fn filtered_items_for(&self, page: &str) -> Vec<Media> {
         let q = self.query.get().to_lowercase();
-        let mut list: Vec<Media> = self
-            .items
-            .get()
-            .into_iter()
-            .filter(|item| {
-                if page == "收藏" && !item.favorite {
-                    return false;
-                }
-                if page == "最近播放" && item.last_played.is_none() {
-                    return false;
-                }
-                if !q.is_empty() && !item.title.to_lowercase().contains(&q) {
-                    return false;
-                }
-                true
-            })
-            .collect();
+        let mut list: Vec<Media> = self.items.with(|items| {
+            items
+                .iter()
+                .filter(|item| Self::matches_filter(item, page, &q))
+                .cloned()
+                .collect()
+        });
 
         if page == "最近播放" {
             list.sort_by_key(|a| std::cmp::Reverse(a.last_played));
         }
-        for item in &list {
-            self.ensure_thumbnail(item);
-        }
         list
+    }
+
+    pub fn has_filtered_items_for(&self, page: &str) -> bool {
+        let q = self.query.get().to_lowercase();
+        self.items
+            .with(|items| items.iter().any(|item| Self::matches_filter(item, page, &q)))
+    }
+
+    fn matches_filter(item: &Media, page: &str, query_lower: &str) -> bool {
+        if page == "收藏" && !item.favorite {
+            return false;
+        }
+        if page == "最近播放" && item.last_played.is_none() {
+            return false;
+        }
+        if !query_lower.is_empty() && !item.title.to_lowercase().contains(query_lower) {
+            return false;
+        }
+        true
     }
 
     pub fn play(&self, path: &str) {

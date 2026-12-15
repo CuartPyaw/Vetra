@@ -787,6 +787,248 @@ where
         .child(build_slot(1))
 }
 
+/// Depth push/pop stage that keeps one primary domain (`keep_key`) mounted in
+/// a persistent slot (switched to `Display::None` after its exit transition)
+/// while sibling domains cross-transition in a two-slot ping-pong stage.
+pub fn depth_page_stage_keep_alive<K, E>(
+    key: impl Fn() -> K + 'static,
+    keep_key: K,
+    direction: impl Fn(&K, &K) -> DepthDirection + 'static,
+    render_keep: impl Fn() -> E + 'static,
+    render_other: impl Fn(K) -> E + Clone + 'static,
+) -> View
+where
+    K: Clone + PartialEq + 'static,
+    E: IntoElement + 'static,
+{
+    let initial = untracked(&key);
+    let init_is_keep = initial == keep_key;
+
+    let keep_visible = signal(init_is_keep);
+    let keep_active = signal(init_is_keep);
+    let keep_z = signal(if init_is_keep { 1i32 } else { 0i32 });
+    let keep_motion = motion();
+
+    let other_keys = [
+        signal(if init_is_keep {
+            None
+        } else {
+            Some((0u64, initial.clone()))
+        }),
+        signal(None::<(u64, K)>),
+    ];
+    let other_active = [signal(!init_is_keep), signal(false)];
+    let other_z = [signal(if init_is_keep { 0i32 } else { 1i32 }), signal(0i32)];
+    let other_motions = [motion(), motion()];
+    let active_other = stored(0usize);
+
+    let prev_key = stored(initial);
+    let generation = stored(0u64);
+    let keep_cmp = keep_key.clone();
+
+    let prime_enter = |m: Motion, dir: DepthDirection| match dir {
+        DepthDirection::Forward => {
+            m.value(MotionChannel::Opacity).set(0.15);
+            m.value(MotionChannel::TranslateX).set(36.0);
+            m.value(MotionChannel::Scale).set(1.0);
+        }
+        DepthDirection::Backward => {
+            m.value(MotionChannel::Opacity).set(0.35);
+            m.value(MotionChannel::TranslateX).set(-18.0);
+            m.value(MotionChannel::Scale).set(0.965);
+        }
+    };
+
+    effect(move || {
+        let next = key();
+        untracked(|| {
+            let prev = prev_key.with(|p| p.clone());
+            if prev == next {
+                return;
+            }
+            prev_key.replace(next.clone());
+            let current_gen = generation.get().wrapping_add(1);
+            generation.replace(current_gen);
+
+            let prev_is_keep = prev == keep_cmp;
+            let next_is_keep = next == keep_cmp;
+            let old_o = active_other.get();
+            let new_o = 1 - old_o;
+
+            if reduce_motion() {
+                keep_motion.reset();
+                other_motions[0].reset();
+                other_motions[1].reset();
+                other_active[0].set(false);
+                other_active[1].set(false);
+                other_keys[0].set(None);
+                other_keys[1].set(None);
+                other_z[0].set(0);
+                other_z[1].set(0);
+                if next_is_keep {
+                    keep_z.set(1);
+                    keep_active.set(true);
+                    keep_visible.set(true);
+                } else {
+                    keep_active.set(false);
+                    keep_visible.set(false);
+                    keep_z.set(0);
+                    other_z[new_o].set(1);
+                    other_active[new_o].set(true);
+                    other_keys[new_o].set(Some((current_gen, next)));
+                    active_other.replace(new_o);
+                }
+                return;
+            }
+
+            let dir = direction(&prev, &next);
+            keep_motion.stop();
+            other_motions[0].stop();
+            other_motions[1].stop();
+
+            if next_is_keep {
+                other_active[old_o].set(false);
+                other_active[new_o].set(false);
+                other_keys[new_o].set(None);
+                other_z[new_o].set(0);
+                match dir {
+                    DepthDirection::Forward => {
+                        other_z[old_o].set(0);
+                        keep_z.set(1);
+                    }
+                    DepthDirection::Backward => {
+                        keep_z.set(0);
+                        other_z[old_o].set(1);
+                    }
+                }
+                let _ = other_motions[old_o].play(page_depth_exit_spec(dir));
+                prime_enter(keep_motion, dir);
+                keep_visible.set(true);
+                keep_active.set(true);
+                let _ = keep_motion.play(page_depth_enter_spec(dir));
+                drop(set_timeout(Duration::from_millis(DEPTH_UNMOUNT_MS), move || {
+                    if generation.get() == current_gen {
+                        other_keys[old_o].set(None);
+                        other_motions[old_o].reset();
+                    }
+                }));
+            } else if prev_is_keep {
+                keep_active.set(false);
+                other_active[old_o].set(false);
+                other_keys[old_o].set(None);
+                other_z[old_o].set(0);
+                match dir {
+                    DepthDirection::Forward => {
+                        keep_z.set(0);
+                        other_z[new_o].set(1);
+                    }
+                    DepthDirection::Backward => {
+                        other_z[new_o].set(0);
+                        keep_z.set(1);
+                    }
+                }
+                let _ = keep_motion.play(page_depth_exit_spec(dir));
+                prime_enter(other_motions[new_o], dir);
+                other_active[new_o].set(true);
+                other_keys[new_o].set(Some((current_gen, next)));
+                active_other.replace(new_o);
+                let _ = other_motions[new_o].play(page_depth_enter_spec(dir));
+                drop(set_timeout(Duration::from_millis(DEPTH_UNMOUNT_MS), move || {
+                    if generation.get() == current_gen {
+                        keep_visible.set(false);
+                        keep_motion.reset();
+                    }
+                }));
+            } else {
+                keep_visible.set(false);
+                keep_active.set(false);
+                keep_z.set(0);
+                other_active[old_o].set(false);
+                match dir {
+                    DepthDirection::Forward => {
+                        other_z[old_o].set(0);
+                        other_z[new_o].set(1);
+                    }
+                    DepthDirection::Backward => {
+                        other_z[new_o].set(0);
+                        other_z[old_o].set(1);
+                    }
+                }
+                let _ = other_motions[old_o].play(page_depth_exit_spec(dir));
+                prime_enter(other_motions[new_o], dir);
+                other_active[new_o].set(true);
+                other_keys[new_o].set(Some((current_gen, next)));
+                active_other.replace(new_o);
+                let _ = other_motions[new_o].play(page_depth_enter_spec(dir));
+                drop(set_timeout(Duration::from_millis(DEPTH_UNMOUNT_MS), move || {
+                    if generation.get() == current_gen {
+                        other_keys[old_o].set(None);
+                        other_motions[old_o].reset();
+                    }
+                }));
+            }
+        });
+    });
+
+    cleanup(move || {
+        keep_motion.stop();
+        other_motions[0].stop();
+        other_motions[1].stop();
+    });
+
+    let keep_slot = view()
+        .absolute()
+        .inset_0()
+        .min_w(px(0.0))
+        .min_h(px(0.0))
+        .z_index(move || keep_z.get())
+        .style_with(move |s| if keep_visible.get() { s } else { s.hidden() })
+        .pointer_events(move || {
+            if keep_active.get() {
+                PointerEvents::Auto
+            } else {
+                PointerEvents::None
+            }
+        })
+        .accessibility_elements_hidden(move || !keep_active.get())
+        .bind_motion(&keep_motion)
+        .child(render_keep());
+
+    let build_other = |idx: usize| {
+        let key_sig = other_keys[idx];
+        let active_sig = other_active[idx];
+        let z_sig = other_z[idx];
+        let slot_motion = other_motions[idx];
+        let render = render_other.clone();
+        view()
+            .absolute()
+            .inset_0()
+            .min_w(px(0.0))
+            .min_h(px(0.0))
+            .z_index(move || z_sig.get())
+            .pointer_events(move || {
+                if active_sig.get() {
+                    PointerEvents::Auto
+                } else {
+                    PointerEvents::None
+                }
+            })
+            .accessibility_elements_hidden(move || !active_sig.get())
+            .bind_motion(&slot_motion)
+            .child(dynamic(move || key_sig.get().map(|(_, k)| render(k))))
+    };
+
+    view()
+        .flex_1()
+        .min_w(px(0.0))
+        .min_h(px(0.0))
+        .relative()
+        .overflow_hidden()
+        .child(keep_slot)
+        .child(build_other(0))
+        .child(build_other(1))
+}
+
 fn vertical_reveal_enter_spec() -> MotionSpec {
     MotionSpec::default()
         .values(MotionChannel::Opacity, [0.0, 1.0])
@@ -955,13 +1197,31 @@ pub fn smooth_scroll_with_back_to_top_tracking(
     smooth_scroll_with_back_to_top_inner(scroll_ref, test_id, Some(scrolled), content)
 }
 
-fn smooth_scroll_with_back_to_top_inner(
-    scroll_ref: ElementRef,
-    test_id: Option<&'static str>,
+/// Updates back-to-top and header-divider signals from a vertical scroll offset.
+pub fn track_scroll_offset(
+    offset_y: f32,
+    show_top: Signal<bool>,
     scrolled: Option<Signal<bool>>,
-    content: impl IntoElement,
+) {
+    let next_top = offset_y > BACK_TO_TOP_THRESHOLD;
+    if show_top.get_untracked() != next_top {
+        show_top.set(next_top);
+    }
+    if let Some(scrolled_sig) = scrolled {
+        let next_scrolled = offset_y > HEADER_DIVIDER_THRESHOLD;
+        if scrolled_sig.get_untracked() != next_scrolled {
+            scrolled_sig.set(next_scrolled);
+        }
+    }
+}
+
+/// Wraps any scrollable view (`smooth_scroll` or `virtual_list`) with the
+/// floating circular "回到顶部" button driven by `show_top` and `scroll_ref`.
+pub fn scroll_overlay_with_back_to_top(
+    scroll_ref: ElementRef,
+    show_top: Signal<bool>,
+    scroller: impl IntoElement,
 ) -> View {
-    let show_top = signal(false);
     let mounted = signal(false);
     let shown = stored(false);
     let generation = stored(0u64);
@@ -995,29 +1255,6 @@ fn smooth_scroll_with_back_to_top_inner(
     cleanup(move || {
         btn_motion.stop();
     });
-
-    let mut scroller = smooth_scroll()
-        .flex_1()
-        .min_h(px(0.0))
-        .element_ref(&scroll_ref)
-        .event_throttle(32.0)
-        .on_scroll(move |e: &ScrollEvent| {
-            let next_top = e.offset.y.0 > BACK_TO_TOP_THRESHOLD;
-            if show_top.get_untracked() != next_top {
-                show_top.set(next_top);
-            }
-            if let Some(scrolled_sig) = scrolled {
-                let next_scrolled = e.offset.y.0 > HEADER_DIVIDER_THRESHOLD;
-                if scrolled_sig.get_untracked() != next_scrolled {
-                    scrolled_sig.set(next_scrolled);
-                }
-            }
-        })
-        .child(content);
-
-    if let Some(id) = test_id {
-        scroller = scroller.test_id(id);
-    }
 
     view()
         .flex_1()
@@ -1070,6 +1307,31 @@ fn smooth_scroll_with_back_to_top_inner(
                         .child(om::icon(IconName::ArrowUp))
                 })),
         )
+}
+
+fn smooth_scroll_with_back_to_top_inner(
+    scroll_ref: ElementRef,
+    test_id: Option<&'static str>,
+    scrolled: Option<Signal<bool>>,
+    content: impl IntoElement,
+) -> View {
+    let show_top = signal(false);
+
+    let mut scroller = smooth_scroll()
+        .flex_1()
+        .min_h(px(0.0))
+        .element_ref(&scroll_ref)
+        .event_throttle(32.0)
+        .on_scroll(move |e: &ScrollEvent| {
+            track_scroll_offset(e.offset.y.0, show_top, scrolled);
+        })
+        .child(content);
+
+    if let Some(id) = test_id {
+        scroller = scroller.test_id(id);
+    }
+
+    scroll_overlay_with_back_to_top(scroll_ref, show_top, scroller)
 }
 
 /// Drives staggered enter/exit animations across `motions` whenever `open`
