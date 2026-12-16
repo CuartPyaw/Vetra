@@ -17,7 +17,7 @@ use icons::{MediaGlyph, brand_logo_svg, glyph_button, media_svg, primary_glyph_b
 use library::{Media, clock, thumbnail_key};
 use nsh_core::{
     RevealOptions, ScrollAlignment,
-    desktop::WindowMode,
+    desktop::{TitleBarOptions, TitleBarStyle, WindowAttributes, WindowMode},
     element::{
         ListLayout, Position,
         desktop::{current_window, window as app_window},
@@ -27,7 +27,7 @@ use nsh_core::{
 };
 use nsh_omarchy::{self as om, IconName, SelectItem, SliderValue, tokens};
 use serde_json::json;
-use state::{VetraController, current_config};
+use state::{AppRoute, HubPage, LibraryTab, VetraController, current_config};
 
 #[native_module("vetra/native")]
 fn native(registry: &mut Registry) {
@@ -58,11 +58,11 @@ enum MainDomain {
 }
 
 impl MainDomain {
-    fn from_page(page: &str) -> Self {
-        match page {
-            "正在播放" => Self::Player,
-            "设置" => Self::Settings,
-            _ => Self::Library,
+    fn from_route(route: AppRoute) -> Self {
+        match route {
+            AppRoute::FocusedPlayer | AppRoute::Hub(HubPage::Player) => Self::Player,
+            AppRoute::Hub(HubPage::Settings) => Self::Settings,
+            AppRoute::Hub(HubPage::Library(_)) => Self::Library,
         }
     }
 
@@ -76,53 +76,9 @@ impl MainDomain {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum LibraryTab {
-    All,
-    Recent,
-    Favorites,
-}
-
-impl LibraryTab {
-    fn from_page(page: &str) -> Option<Self> {
-        match page {
-            "视频库" => Some(Self::All),
-            "最近播放" => Some(Self::Recent),
-            "收藏" => Some(Self::Favorites),
-            _ => None,
-        }
-    }
-
-    fn page_name(self) -> &'static str {
-        match self {
-            Self::All => "视频库",
-            Self::Recent => "最近播放",
-            Self::Favorites => "收藏",
-        }
-    }
-
-    fn subtitle(self) -> &'static str {
-        match self {
-            Self::All => "你的所有视频，井井有条。",
-            Self::Recent => "从上次停下的地方，继续。",
-            Self::Favorites => "值得再看一次的精彩。",
-        }
-    }
-
-    fn section_title(self) -> &'static str {
-        match self {
-            Self::All => "全部视频",
-            Self::Recent => "观看记录",
-            Self::Favorites => "我的收藏",
-        }
-    }
-
-    fn order(self) -> usize {
-        match self {
-            Self::All => 0,
-            Self::Recent => 1,
-            Self::Favorites => 2,
-        }
-    }
+enum PlayerChrome {
+    Hub,
+    Focused,
 }
 
 fn build_window_content(cfg: state::LaunchConfig) -> impl IntoElement {
@@ -130,6 +86,13 @@ fn build_window_content(cfg: state::LaunchConfig) -> impl IntoElement {
     ui::init_liquid_glass_theme();
 
     let win = current_window();
+    let mut title_bar_opts = TitleBarOptions::default();
+    title_bar_opts.style = TitleBarStyle::Hidden;
+    title_bar_opts.height = Some(px(48.0));
+    let mut win_attrs = WindowAttributes::default();
+    win_attrs.title_bar = Some(title_bar_opts);
+    win.set(win_attrs);
+
     let ctrl = VetraController::new(cfg, win.clone());
 
     {
@@ -151,21 +114,12 @@ fn build_window_content(cfg: state::LaunchConfig) -> impl IntoElement {
     bind_shortcuts(&ctrl);
 
     let ctrl_drop = ctrl.clone();
-    let ctrl_backdrop = ctrl.clone();
-    let ctrl_title = ctrl.clone();
-    let ctrl_side = ctrl.clone();
-    let ctrl_domain_key = ctrl.clone();
-    let ctrl_main = ctrl.clone();
-    let ctrl_mini_open = ctrl.clone();
-    let ctrl_mini = ctrl.clone();
-    let ctrl_preview = ctrl.clone();
+    let ctrl_shell = ctrl.clone();
+    let ctrl_focused = ctrl.clone();
+    let ctrl_hub = ctrl.clone();
+    let ctrl_preview = ctrl;
 
-    let mini_open = computed(move || {
-        ctrl_mini_open.current.get().is_some()
-            && ctrl_mini_open.page.get().as_ref() != "正在播放"
-    });
-    let ctrl_main_keep = ctrl_main.clone();
-    let ctrl_main_other = ctrl_main.clone();
+    let is_focused = computed(move || ctrl_shell.route.get() == AppRoute::FocusedPlayer);
 
     view()
         .relative()
@@ -175,6 +129,45 @@ fn build_window_content(cfg: state::LaunchConfig) -> impl IntoElement {
         .on_file_drop(move |ev: &FileDropEvent| {
             ctrl_drop.handle_file_drop(&ev.uris);
         })
+        .child(dynamic(move || {
+            if is_focused.get() {
+                build_focused_player_shell(ctrl_focused.clone()).into_element()
+            } else {
+                build_hub_shell(ctrl_hub.clone()).into_element()
+            }
+        }))
+        .child(when(
+            move || {
+                ctrl_preview.preview_visible.get() && ctrl_preview.route.get().is_player_active()
+            },
+            move || build_seek_preview_overlay(ctrl_preview.clone()),
+        ))
+        .child(ui::toaster())
+}
+
+fn build_focused_player_shell(ctrl: VetraController) -> impl IntoElement {
+    build_player_view(ctrl, PlayerChrome::Focused)
+}
+
+fn build_hub_shell(ctrl: VetraController) -> impl IntoElement {
+    let ctrl_backdrop = ctrl.clone();
+    let ctrl_title = ctrl.clone();
+    let ctrl_side = ctrl.clone();
+    let ctrl_domain_key = ctrl.clone();
+    let ctrl_main = ctrl.clone();
+    let ctrl_mini_open = ctrl.clone();
+    let ctrl_mini = ctrl.clone();
+
+    let mini_open = computed(move || {
+        ctrl_mini_open.current.get().is_some() && !ctrl_mini_open.route.get().is_player_active()
+    });
+    let ctrl_main_keep = ctrl_main.clone();
+    let ctrl_main_other = ctrl_main;
+
+    view()
+        .relative()
+        .flex_1()
+        .min_h(px(0.0))
         .child(when(
             move || !ctrl_backdrop.fullscreen.get(),
             ui::ambient_backdrop,
@@ -198,7 +191,7 @@ fn build_window_content(cfg: state::LaunchConfig) -> impl IntoElement {
                         .min_w(px(0.0))
                         .min_h(px(0.0))
                         .child(ui::depth_page_stage_keep_alive(
-                            move || MainDomain::from_page(ctrl_domain_key.page.get().as_ref()),
+                            move || MainDomain::from_route(ctrl_domain_key.route.get()),
                             MainDomain::Library,
                             move |prev, next| {
                                 if next.order() >= prev.order() {
@@ -209,9 +202,11 @@ fn build_window_content(cfg: state::LaunchConfig) -> impl IntoElement {
                             },
                             move || build_library_view(ctrl_main_keep.clone()).into_element(),
                             move |domain| match domain {
-                                MainDomain::Player => {
-                                    build_player_view(ctrl_main_other.clone()).into_element()
-                                }
+                                MainDomain::Player => build_player_view(
+                                    ctrl_main_other.clone(),
+                                    PlayerChrome::Hub,
+                                )
+                                .into_element(),
                                 MainDomain::Settings => {
                                     build_settings_view(ctrl_main_other.clone()).into_element()
                                 }
@@ -223,19 +218,11 @@ fn build_window_content(cfg: state::LaunchConfig) -> impl IntoElement {
                         })),
                 ),
         )
-        .child(when(
-            move || {
-                ctrl_preview.preview_visible.get()
-                    && ctrl_preview.page.get().as_ref() == "正在播放"
-            },
-            move || build_seek_preview_overlay(ctrl_preview.clone()),
-        ))
-        .child(ui::toaster())
         .child({
             let c_title = ctrl.clone();
             let c_open = ctrl.clone();
             let c_close = ctrl.clone();
-            let c_act = ctrl.clone();
+            let c_act = ctrl;
             om::alert_dialog(
                 move || {
                     SharedString::from(format!(
@@ -310,73 +297,91 @@ fn bind_shortcuts(ctrl: &VetraController) {
             c.exit_manage_mode();
         } else if c.fullscreen.get_untracked() {
             c.toggle_fullscreen();
-        } else if c.page.get_untracked().as_ref() != "视频库" {
-            c.navigate("视频库");
+        } else {
+            match c.route.get_untracked() {
+                AppRoute::FocusedPlayer => {
+                    if c.tracks_visible.get_untracked() {
+                        c.tracks_visible.set(false);
+                    } else if c.queue_visible.get_untracked() {
+                        c.queue_visible.set(false);
+                    }
+                }
+                AppRoute::Hub(
+                    HubPage::Player
+                    | HubPage::Settings
+                    | HubPage::Library(LibraryTab::Recent | LibraryTab::Favorites),
+                ) => {
+                    c.back_to_library();
+                }
+                AppRoute::Hub(HubPage::Library(LibraryTab::All)) => {}
+            }
         }
     });
 }
 
 // ---- TitleBar & Sidebar ---------------------------------------------------
 
-fn build_title_bar(ctrl: VetraController) -> impl IntoElement {
+fn build_window_controls(ctrl: VetraController) -> impl IntoElement {
     let ctrl_min = ctrl.clone();
     let ctrl_max = ctrl.clone();
-    let ctrl_close = ctrl.clone();
+    let ctrl_close = ctrl;
+
+    view()
+        .flex_row()
+        .items_center()
+        .gap(px(tokens::SPACE_1))
+        .child(glyph_button(
+            || MediaGlyph::WindowMin,
+            "最小化",
+            || false,
+            || false,
+            move || ctrl_min.minimize_window(),
+        ))
+        .child(glyph_button(
+            || MediaGlyph::Maximize,
+            "最大化",
+            || false,
+            || false,
+            move || ctrl_max.toggle_maximize(),
+        ))
+        .child(
+            om::icon_button(IconName::X, "关闭窗口")
+                .small()
+                .rounded(px(ui::RADIUS_FULL))
+                .text_color(ui::control_fg())
+                .self_center()
+                .on_press(move || ctrl_close.close_window()),
+        )
+}
+
+fn build_title_bar(ctrl: VetraController) -> impl IntoElement {
+    let ctrl_controls = ctrl.clone();
 
     om::title_bar()
         .bg(AdaptiveColor::TRANSPARENT)
         .border_color(ui::glass_hairline())
         .title(move || {
-            if let Some(curr) = ctrl.current.get()
-                && let Some(item) = ctrl.items.get().into_iter().find(|m| m.path == curr)
-            {
-                return SharedString::from(format!("Vetra — {}", item.title));
+            if let Some(curr) = ctrl.current.get() {
+                return SharedString::from(format!("Vetra — {}", curr.title));
             }
             SharedString::from("Vetra")
         })
         .child(view().flex_1())
-        .child(
-            view()
-                .flex_row()
-                .items_center()
-                .gap(px(tokens::SPACE_1))
-                .child(glyph_button(
-                    || MediaGlyph::WindowMin,
-                    "最小化",
-                    || false,
-                    || false,
-                    move || ctrl_min.minimize_window(),
-                ))
-                .child(glyph_button(
-                    || MediaGlyph::Maximize,
-                    "最大化",
-                    || false,
-                    || false,
-                    move || ctrl_max.toggle_maximize(),
-                ))
-                .child(
-                    om::icon_button(IconName::X, "关闭窗口")
-                        .small()
-                        .rounded(px(ui::RADIUS_FULL))
-                        .text_color(ui::control_fg())
-                        .self_center()
-                        .on_press(move || ctrl_close.close_window()),
-                ),
-        )
+        .child(build_window_controls(ctrl_controls))
 }
 
 fn build_sidebar(ctrl: VetraController) -> impl IntoElement {
     let ctrl_count = ctrl.clone();
-    let page = ctrl.page;
+    let route = ctrl.route;
 
-    let nav_item = |target: &'static str, label: &'static str, icon: IconName| {
+    let nav_item = |target: HubPage, label: &'static str, icon: IconName| {
         let c_nav = ctrl.clone();
         ui::sidebar_item(
             label,
             icon,
-            move || page.get().as_ref() == target,
+            move || route.get() == AppRoute::Hub(target),
             || false,
-            move || c_nav.navigate(target),
+            move || c_nav.navigate_hub(target),
         )
         .into_element()
     };
@@ -428,15 +433,23 @@ fn build_sidebar(ctrl: VetraController) -> impl IntoElement {
                 "媒体库",
                 true,
                 [
-                    nav_item("视频库", "视频库", IconName::Folder),
-                    nav_item("最近播放", "最近播放", IconName::Calendar),
-                    nav_item("收藏", "收藏", IconName::Heart),
+                    nav_item(HubPage::Library(LibraryTab::All), "视频库", IconName::Folder),
+                    nav_item(
+                        HubPage::Library(LibraryTab::Recent),
+                        "最近播放",
+                        IconName::Calendar,
+                    ),
+                    nav_item(
+                        HubPage::Library(LibraryTab::Favorites),
+                        "收藏",
+                        IconName::Heart,
+                    ),
                 ],
             ),
             ui::sidebar_section(
                 "系统",
                 false,
-                [nav_item("设置", "设置", IconName::Settings)],
+                [nav_item(HubPage::Settings, "设置", IconName::Settings)],
             ),
         ],
     )
@@ -464,8 +477,11 @@ fn build_library_view(ctrl: VetraController) -> impl IntoElement {
     let ctrl_busy = ctrl.clone();
     let ctrl_content = ctrl.clone();
 
-    let initial_tab =
-        LibraryTab::from_page(ctrl.page.get_untracked().as_ref()).unwrap_or(LibraryTab::All);
+    let initial_tab = ctrl
+        .route
+        .get_untracked()
+        .library_tab()
+        .unwrap_or(LibraryTab::All);
     let active_tab = signal(initial_tab);
     let grid_stage_key = signal((0u64, initial_tab, None::<ui::DepthDirection>));
     let card_stagger_pulse = signal((0u64, ui::DepthDirection::Forward));
@@ -473,7 +489,7 @@ fn build_library_view(ctrl: VetraController) -> impl IntoElement {
     let busy_open = computed(move || ctrl_busy.busy.get());
 
     let initial_paths: Vec<String> = untracked(|| {
-        ctrl.filtered_items_for(initial_tab.page_name())
+        ctrl.filtered_items_for(initial_tab)
             .into_iter()
             .map(|m| m.path)
             .collect()
@@ -494,13 +510,13 @@ fn build_library_view(ctrl: VetraController) -> impl IntoElement {
     //   mounted in place (zero duplicate-cover jitter) and pulses a single-layer directional card
     //   stagger so the cards still glide fluidly with the headings.
     effect(move || {
-        let page = ctrl_tab.page.get();
+        let route = ctrl_tab.route.get();
         let _query = ctrl_tab.query.get();
         let _items = ctrl_tab.items.get();
-        if let Some(next_tab) = LibraryTab::from_page(page.as_ref()) {
+        if let Some(next_tab) = route.library_tab() {
             let next_paths: Vec<String> = untracked(|| {
                 ctrl_tab
-                    .filtered_items_for(next_tab.page_name())
+                    .filtered_items_for(next_tab)
                     .into_iter()
                     .map(|m| m.path)
                     .collect()
@@ -617,8 +633,8 @@ fn build_library_view(ctrl: VetraController) -> impl IntoElement {
                                     let c_done = c_mode.clone();
 
                                     let all_selected = computed(move || {
-                                        let selectable = c_sel_all_state
-                                            .selectable_paths_for(active_tab.get().page_name());
+                                        let selectable =
+                                            c_sel_all_state.selectable_paths_for(active_tab.get());
                                         let selected = c_sel_all_state.selected_paths.get();
                                         !selectable.is_empty()
                                             && selectable.iter().all(|p| selected.contains(p))
@@ -626,8 +642,7 @@ fn build_library_view(ctrl: VetraController) -> impl IntoElement {
                                     let has_selectable = computed({
                                         let c = c_mode.clone();
                                         move || {
-                                            !c.selectable_paths_for(active_tab.get().page_name())
-                                                .is_empty()
+                                            !c.selectable_paths_for(active_tab.get()).is_empty()
                                         }
                                     });
 
@@ -710,9 +725,8 @@ fn build_library_view(ctrl: VetraController) -> impl IntoElement {
                                             om::icon(IconName::Pencil).size(14.0),
                                             move || {
                                                 c_manage_dis.busy.get()
-                                                    || !c_manage_dis.has_filtered_items_for(
-                                                        active_tab.get().page_name(),
-                                                    )
+                                                    || !c_manage_dis
+                                                        .has_filtered_items_for(active_tab.get())
                                             },
                                             move || c_manage_act.enter_manage_mode(),
                                         ))
@@ -827,7 +841,7 @@ fn build_library_tab_content(
     // video list never tears down or remounts unchanged media cards and covers.
     let visible_items = computed(move || {
         let tab = slot_tab.get();
-        ctrl_items.filtered_items_for(tab.page_name())
+        ctrl_items.filtered_items_for(tab)
     });
 
     let scroll_ref = element_ref();
@@ -842,7 +856,11 @@ fn build_library_tab_content(
         let current = ctrl_scroll_tick.scroll_top_tick.get();
         if seen_scroll_tick.replace(current) != current
             && grid_stage_key.get_untracked().0 == epoch
-            && LibraryTab::from_page(ctrl_scroll_tick.page.get_untracked().as_ref()).is_some()
+            && ctrl_scroll_tick
+                .route
+                .get_untracked()
+                .library_tab()
+                .is_some()
         {
             ui::scroll_to_top(scroll_ref);
         }
@@ -1140,14 +1158,19 @@ fn build_media_card(
 
     let thumb_memo = computed(move || c_thumb.thumbs.with(|m| m.get(&key).cloned()));
     effect(move || {
-        let page = c_thumb_req.page.get();
-        if LibraryTab::from_page(page.as_ref()).is_some() && thumb_memo.get().is_none() {
+        let route = c_thumb_req.route.get();
+        if route.library_tab().is_some() && thumb_memo.get().is_none() {
             c_thumb_req.ensure_thumbnail(&item_for_thumb);
         }
     });
 
     let is_playing = computed(move || {
-        c_playing.current.get().as_deref() == Some(path_playing_sig.as_str())
+        c_playing
+            .current
+            .get()
+            .as_ref()
+            .map(|c| c.path.as_str())
+            == Some(path_playing_sig.as_str())
     });
     let is_selected = computed(move || c_selected.selected_paths.get().contains(&path_selected_sig));
 
@@ -1452,11 +1475,12 @@ fn card_icon_button(
 
 // ---- Now Playing View -----------------------------------------------------
 
-fn build_player_view(ctrl: VetraController) -> impl IntoElement {
+fn build_player_view(ctrl: VetraController, chrome: PlayerChrome) -> impl IntoElement {
     let c_hdr_fs = ctrl.clone();
     let c_hdr = ctrl.clone();
     let c_stage = ctrl.clone();
     let c_loaded = ctrl.clone();
+    let c_placeholder = ctrl.clone();
     let c_queue_vis = ctrl.clone();
     let c_queue = ctrl.clone();
     let c_tracks_vis = ctrl.clone();
@@ -1471,20 +1495,21 @@ fn build_player_view(ctrl: VetraController) -> impl IntoElement {
 
     view()
         .flex_1()
+        .flex_row()
         .min_h(px(0.0))
-        .child(when(
-            move || !c_hdr_fs.fullscreen.get(),
-            move || build_player_header(c_hdr.clone()),
-        ))
         .child(
             view()
                 .flex_1()
-                .flex_row()
+                .min_w(px(0.0))
                 .min_h(px(0.0))
+                .relative()
+                .overflow_hidden()
                 .child(
                     view()
+                        .test_id("player-video-stage")
                         .flex_1()
-                        .min_w(px(0.0))
+                        .w_full()
+                        .h_full()
                         .bg(rgb(0x050608))
                         .items_center()
                         .justify_center()
@@ -1506,6 +1531,7 @@ fn build_player_view(ctrl: VetraController) -> impl IntoElement {
                                 move || !c.player_state.get().loaded
                             },
                             move || {
+                                let c_cap = c_placeholder.clone();
                                 view()
                                     .absolute()
                                     .inset_0()
@@ -1519,64 +1545,90 @@ fn build_player_view(ctrl: VetraController) -> impl IntoElement {
                                             .child(media_svg(MediaGlyph::Play, 44.0)),
                                     )
                                     .child(
-                                        om::caption("正在准备画面…")
-                                            .text_shadow(ui::text_halo()),
+                                        om::caption(move || {
+                                            if c_cap.current.get().is_some() || c_cap.busy.get() {
+                                                SharedString::from("正在准备画面…")
+                                            } else {
+                                                SharedString::from("未找到可播放的视频")
+                                            }
+                                        })
+                                        .text_shadow(ui::text_halo()),
                                     )
                             },
                         )),
                 )
-                .child(ui::horizontal_reveal(queue_open, move || {
-                    build_queue_panel(c_queue.clone(), queue_open)
-                })),
+                .child(when(
+                    move || !c_hdr_fs.fullscreen.get(),
+                    move || build_player_header(c_hdr.clone(), chrome),
+                ))
+                .child(
+                    view()
+                        .absolute()
+                        .bottom_0()
+                        .left_0()
+                        .right_0()
+                        .child(
+                            nsh_base::collapsible()
+                                .open(move || c_tracks_vis.tracks_visible.get())
+                                .reveal(true)
+                                .reveal_spring(Some(ui::spring_reveal()))
+                                .content(build_tracks_bar(c_tracks.clone())),
+                        )
+                        .child(build_transport_bar(c_bar)),
+                ),
         )
-        .child(
-            nsh_base::collapsible()
-                .open(move || c_tracks_vis.tracks_visible.get())
-                .reveal(true)
-                .reveal_spring(Some(ui::spring_reveal()))
-                .content(build_tracks_bar(c_tracks.clone())),
-        )
-        .child(build_transport_bar(c_bar))
+        .child(ui::horizontal_reveal(queue_open, move || {
+            build_queue_panel(c_queue.clone(), queue_open)
+        }))
 }
 
-fn build_player_header(ctrl: VetraController) -> impl IntoElement {
+fn build_player_header(ctrl: VetraController, chrome: PlayerChrome) -> impl IntoElement {
     let c_back = ctrl.clone();
     let c_title = ctrl.clone();
-    let c_meta = ctrl.clone();
     let c_open = ctrl.clone();
+    let c_win = ctrl.clone();
     let queue_visible = ctrl.queue_visible;
 
-    view()
-        .h(px(54.0))
+    let leading_button = match chrome {
+        PlayerChrome::Hub => om::icon_button(IconName::ArrowLeft, "返回媒体库")
+            .rounded(px(ui::RADIUS_FULL))
+            .text_color(ui::control_fg())
+            .self_center()
+            .on_press(move || c_back.back_to_library())
+            .into_element(),
+        PlayerChrome::Focused => om::icon_button(IconName::Folder, "打开媒体库")
+            .test_id("focused-open-library")
+            .rounded(px(ui::RADIUS_FULL))
+            .text_color(ui::control_fg())
+            .self_center()
+            .on_press(move || c_back.enter_hub())
+            .into_element(),
+    };
+
+    let mut header = view()
+        .test_id("player-header")
+        .absolute()
+        .top_0()
+        .left_0()
+        .right_0()
+        .h(px(48.0))
         .px(px(tokens::SPACE_4))
         .flex_row()
         .items_center()
         .gap(px(tokens::SPACE_3))
-        .bg(ui::glass_dock_bg())
         .bg_linear(deg(180.0))
-        .gradient_from(ui::glass_sheen_via())
-        .gradient_to(AdaptiveColor::TRANSPARENT)
-        .border_b(px(tokens::BORDER))
-        .border_color(ui::glass_hairline())
-        .child(
-            om::icon_button(IconName::ArrowLeft, "返回媒体库")
-                .rounded(px(ui::RADIUS_FULL))
-                .text_color(ui::control_fg())
-                .self_center()
-                .on_press(move || c_back.navigate("视频库")),
-        )
+        .gradient_from(ui::player_scrim_strong())
+        .gradient_via(ui::player_scrim_mid())
+        .gradient_to(ui::player_scrim_clear())
+        .child(leading_button)
         .child(
             view()
                 .flex_1()
                 .min_w(px(0.0))
-                .gap(px(2.0))
                 .child(
                     text(move || {
-                        if let Some(curr) = c_title.current.get()
-                            && let Some(item) =
-                                c_title.items.get().into_iter().find(|m| m.path == curr)
-                        {
-                            return SharedString::from(item.title);
+                        if let Some(curr) = c_title.current.get() {
+                            return SharedString::from(curr.title);
                         }
                         SharedString::from("选择一个视频开始播放")
                     })
@@ -1585,25 +1637,6 @@ fn build_player_header(ctrl: VetraController) -> impl IntoElement {
                     .truncate()
                     .text_shadow(ui::text_halo())
                     .text_color(tokens::bright),
-                )
-                .child(
-                    om::caption(move || {
-                        let s = c_meta.player_state.get();
-                        if s.width > 0 && s.height > 0 {
-                            if s.codec.is_empty() {
-                                SharedString::from(format!("{} × {}", s.width, s.height))
-                            } else {
-                                SharedString::from(format!(
-                                    "{} × {} · {}",
-                                    s.width, s.height, s.codec
-                                ))
-                            }
-                        } else {
-                            SharedString::from("本地播放")
-                        }
-                    })
-                    .tabular_nums()
-                    .text_shadow(ui::text_halo()),
                 ),
         )
         .child(
@@ -1617,7 +1650,15 @@ fn build_player_header(ctrl: VetraController) -> impl IntoElement {
             MediaGlyph::Queue,
             "播放队列",
             queue_visible,
-        ))
+        ));
+
+    if chrome == PlayerChrome::Focused {
+        header = header
+            .window_drag(true)
+            .child(build_window_controls(c_win));
+    }
+
+    header
 }
 
 fn build_queue_panel(ctrl: VetraController, open: Memo<bool>) -> impl IntoElement {
@@ -1682,18 +1723,19 @@ fn build_queue_panel(ctrl: VetraController, open: Memo<bool>) -> impl IntoElemen
                         .child(dynamic(move || {
                             let queue = c_list.queue.get();
                             let current = c_list.current.get();
-                            let all_items = c_list.items.get();
                             let c = c_list.clone();
 
                             view()
                                 .p(px(tokens::SPACE_2))
                                 .gap(px(tokens::SPACE_1))
-                                .children(queue.into_iter().enumerate().filter_map(|(idx, path)| {
-                                    let item = all_items.iter().find(|m| m.path == path)?;
-                                    let is_curr = current.as_deref() == Some(path.as_str());
+                                .children(queue.into_iter().enumerate().map(|(idx, item)| {
+                                    let is_curr = current
+                                        .as_ref()
+                                        .is_some_and(|curr| curr.path == item.path);
                                     let title = item.title.clone();
-                                    let play_path = path.clone();
-                                    let rm_path = path;
+                                    let play_item = item.clone();
+                                    let curr_key = item.path.clone();
+                                    let rm_path = item.path;
                                     let c_play = c.clone();
                                     let c_rm = c.clone();
 
@@ -1704,7 +1746,7 @@ fn build_queue_panel(ctrl: VetraController, open: Memo<bool>) -> impl IntoElemen
 
                                     if is_curr {
                                         let row_ref = element_ref();
-                                        let curr_path = Some(play_path.clone());
+                                        let curr_path = Some(curr_key);
                                         let try_reveal = move || {
                                             if open.get_untracked()
                                                 && untracked(|| {
@@ -1734,66 +1776,66 @@ fn build_queue_panel(ctrl: VetraController, open: Memo<bool>) -> impl IntoElemen
                                         );
                                     }
 
-                                    Some(
-                                        row.child(
-                                            view()
-                                                .flex_1()
-                                                .min_w(px(0.0))
-                                                .flex_row()
-                                                .items_center()
-                                                .gap(px(tokens::SPACE_2))
-                                                .px(px(tokens::SPACE_2))
-                                                .py(px(6.0))
-                                                .rounded(px(ui::RADIUS_MD))
-                                                .bg(move || {
-                                                    if is_curr {
-                                                        tokens::selected_fill()
-                                                    } else {
-                                                        transparent_black().into()
-                                                    }
-                                                })
-                                                .transition_colors()
-                                                .style_with(|s| ui::apply_spring_ease(s, ui::spring_snappy()))
-                                                .hover(|s| s.bg(tokens::hover_fill))
-                                                .accessible(true)
-                                                .role(AccessibilityRole::Button)
-                                                .label(format!("播放队列项 {title}"))
-                                                .on_press(move |_: &PressEvent| {
-                                                    c_play.play(&play_path)
-                                                })
-                                                .child(
-                                                    text(format!("{:02}", idx + 1))
-                                                        .text_size(px(tokens::TEXT_XS))
-                                                        .font_family(tokens::font_mono)
-                                                        .tabular_nums()
-                                                        .text_color(tokens::secondary),
-                                                )
-                                                .child(
-                                                    text(title)
-                                                        .flex_1()
-                                                        .truncate()
-                                                        .text_size(px(tokens::TEXT_MD))
-                                                        .text_color(move || {
-                                                            if is_curr {
-                                                                tokens::accent()
-                                                            } else {
-                                                                tokens::foreground()
-                                                            }
-                                                        }),
-                                                ),
-                                        )
-                                        .child(
-                                            om::icon_button(
-                                                IconName::X,
-                                                format!("移出队列 {}", idx + 1),
+                                    row.child(
+                                        view()
+                                            .flex_1()
+                                            .min_w(px(0.0))
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(tokens::SPACE_2))
+                                            .px(px(tokens::SPACE_2))
+                                            .py(px(6.0))
+                                            .rounded(px(ui::RADIUS_MD))
+                                            .bg(move || {
+                                                if is_curr {
+                                                    tokens::selected_fill()
+                                                } else {
+                                                    transparent_black().into()
+                                                }
+                                            })
+                                            .transition_colors()
+                                            .style_with(|s| {
+                                                ui::apply_spring_ease(s, ui::spring_snappy())
+                                            })
+                                            .hover(|s| s.bg(tokens::hover_fill))
+                                            .accessible(true)
+                                            .role(AccessibilityRole::Button)
+                                            .label(format!("播放队列项 {title}"))
+                                            .on_press(move |_: &PressEvent| {
+                                                c_play.play_item(play_item.clone())
+                                            })
+                                            .child(
+                                                text(format!("{:02}", idx + 1))
+                                                    .text_size(px(tokens::TEXT_XS))
+                                                    .font_family(tokens::font_mono)
+                                                    .tabular_nums()
+                                                    .text_color(tokens::secondary),
                                             )
-                                            .small()
-                                            .rounded(px(ui::RADIUS_SM))
-                                            .text_color(ui::control_fg())
-                                            .self_center()
-                                            .disabled(is_curr)
-                                            .on_press(move || c_rm.remove_from_queue(&rm_path)),
-                                        ),
+                                            .child(
+                                                text(title)
+                                                    .flex_1()
+                                                    .truncate()
+                                                    .text_size(px(tokens::TEXT_MD))
+                                                    .text_color(move || {
+                                                        if is_curr {
+                                                            tokens::accent()
+                                                        } else {
+                                                            tokens::foreground()
+                                                        }
+                                                    }),
+                                            ),
+                                    )
+                                    .child(
+                                        om::icon_button(
+                                            IconName::X,
+                                            format!("移出队列 {}", idx + 1),
+                                        )
+                                        .small()
+                                        .rounded(px(ui::RADIUS_SM))
+                                        .text_color(ui::control_fg())
+                                        .self_center()
+                                        .disabled(is_curr)
+                                        .on_press(move || c_rm.remove_from_queue(&rm_path)),
                                     )
                                 }))
                         })),
@@ -1810,7 +1852,7 @@ fn build_queue_panel(ctrl: VetraController, open: Memo<bool>) -> impl IntoElemen
                         .w_full()
                         .rounded(px(ui::RADIUS_FULL))
                         .text_color(ui::control_fg())
-                        .on_press(move || c_lib.navigate("视频库")),
+                        .on_press(move || c_lib.enter_hub()),
                 ),
         )
 }
@@ -2039,16 +2081,15 @@ fn build_transport_bar(ctrl: VetraController) -> impl IntoElement {
     ];
 
     view()
+        .test_id("player-transport-bar")
         .px(px(tokens::SPACE_6))
-        .py(px(tokens::SPACE_3))
-        .gap(px(tokens::SPACE_2))
-        .bg(ui::glass_dock_bg())
+        .pt(px(tokens::SPACE_2))
+        .pb(px(tokens::SPACE_3))
+        .gap(px(2.0))
         .bg_linear(deg(180.0))
-        .gradient_from(ui::glass_sheen_via())
-        .gradient_to(AdaptiveColor::TRANSPARENT)
-        .border_t(px(tokens::BORDER))
-        .border_color(ui::glass_border())
-        .shadow(ui::glass_dock_shadow())
+        .gradient_from(ui::player_scrim_clear())
+        .gradient_via(ui::player_scrim_mid())
+        .gradient_to(ui::player_scrim_strong())
         .child(
             view()
                 .flex_row()
@@ -2067,7 +2108,6 @@ fn build_transport_bar(ctrl: VetraController) -> impl IntoElement {
                     view()
                         .test_id("seek-bar")
                         .flex_1()
-                        .py(px(2.0))
                         .on_layout(move |bounds: &Bounds<Points>| {
                             c_layout.seek_bounds.set(*bounds);
                         })
@@ -2436,14 +2476,11 @@ fn build_mini_player(ctrl: VetraController) -> impl IntoElement {
                         .role(AccessibilityRole::Button)
                         .label("返回正在播放")
                         .test_id("mini-player-open")
-                        .on_press(move |_: &PressEvent| c_back.navigate("正在播放"))
+                        .on_press(move |_: &PressEvent| c_back.navigate_hub(HubPage::Player))
                         .child(
                             text(move || {
-                                if let Some(curr) = c_title.current.get()
-                                    && let Some(item) =
-                                        c_title.items.get().into_iter().find(|m| m.path == curr)
-                                {
-                                    return SharedString::from(item.title);
+                                if let Some(curr) = c_title.current.get() {
+                                    return SharedString::from(curr.title);
                                 }
                                 SharedString::from("正在播放")
                             })

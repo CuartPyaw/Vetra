@@ -24,8 +24,8 @@ use nsh_core::{
 use crate::{
     library::{
         Library, Media, SUBTITLE_EXTENSIONS, THUMBNAIL_CACHE_PREFIX, VIDEO_EXTENSIONS, clock,
-        create_private_dir, default_data_dir, discover, is_subtitle, migrate_legacy_data_dir,
-        thumbnail_key,
+        create_private_dir, default_data_dir, discover, is_subtitle, is_video,
+        migrate_legacy_data_dir, thumbnail_key,
     },
     mpv::{CancelToken, DecodeError, Decoder, PreviewFrame, SharedFrame, State as MpvState},
     player_bridge::{
@@ -36,9 +36,159 @@ use crate::{
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NonEmptyPaths {
+    pub first: PathBuf,
+    pub rest: Vec<PathBuf>,
+}
+
+impl NonEmptyPaths {
+    pub fn from_vec(paths: Vec<PathBuf>) -> Option<Self> {
+        let mut iter = paths.into_iter();
+        let first = iter.next()?;
+        Some(Self {
+            first,
+            rest: iter.collect(),
+        })
+    }
+
+    pub fn into_vec(self) -> Vec<PathBuf> {
+        let mut out = Vec::with_capacity(1 + self.rest.len());
+        out.push(self.first);
+        out.extend(self.rest);
+        out
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &PathBuf> {
+        std::iter::once(&self.first).chain(self.rest.iter())
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum LaunchIntent {
+    #[default]
+    OpenHub,
+    PlayTargets {
+        targets: NonEmptyPaths,
+        subtitles: Vec<PathBuf>,
+    },
+    AttachSubtitles(NonEmptyPaths),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LibraryTab {
+    All,
+    Recent,
+    Favorites,
+}
+
+impl LibraryTab {
+    pub fn page_name(self) -> &'static str {
+        match self {
+            Self::All => "视频库",
+            Self::Recent => "最近播放",
+            Self::Favorites => "收藏",
+        }
+    }
+
+    pub fn subtitle(self) -> &'static str {
+        match self {
+            Self::All => "你的所有视频，井井有条。",
+            Self::Recent => "从上次停下的地方，继续。",
+            Self::Favorites => "值得再看一次的精彩。",
+        }
+    }
+
+    pub fn section_title(self) -> &'static str {
+        match self {
+            Self::All => "全部视频",
+            Self::Recent => "观看记录",
+            Self::Favorites => "我的收藏",
+        }
+    }
+
+    pub fn order(self) -> usize {
+        match self {
+            Self::All => 0,
+            Self::Recent => 1,
+            Self::Favorites => 2,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HubPage {
+    Library(LibraryTab),
+    Player,
+    Settings,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AppRoute {
+    FocusedPlayer,
+    Hub(HubPage),
+}
+
+impl AppRoute {
+    pub fn is_focused_player(self) -> bool {
+        matches!(self, Self::FocusedPlayer)
+    }
+
+    pub fn is_player_active(self) -> bool {
+        matches!(self, Self::FocusedPlayer | Self::Hub(HubPage::Player))
+    }
+
+    pub fn library_tab(self) -> Option<LibraryTab> {
+        match self {
+            Self::Hub(HubPage::Library(tab)) => Some(tab),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlayItem {
+    pub path: String,
+    pub title: String,
+}
+
+impl PlayItem {
+    pub fn from_media(media: &Media) -> Self {
+        Self {
+            path: media.path.clone(),
+            title: media.title.clone(),
+        }
+    }
+
+    pub fn external(path: &Path) -> Self {
+        let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let path_str = canonical.to_string_lossy().into_owned();
+        let title = canonical
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| path_str.clone());
+        Self {
+            path: path_str,
+            title,
+        }
+    }
+}
+
+struct PendingSubtitles {
+    target_path: String,
+    files: Vec<PathBuf>,
+}
+
+enum LibraryStore {
+    Unloaded { data_dir: PathBuf },
+    Loaded(Library),
+    Failed,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LaunchConfig {
     pub data_dir: PathBuf,
-    pub initial_paths: Vec<PathBuf>,
+    pub intent: LaunchIntent,
     pub silent: bool,
     pub enable_mpv: bool,
 }
@@ -47,7 +197,7 @@ impl Default for LaunchConfig {
     fn default() -> Self {
         Self {
             data_dir: default_data_dir(),
-            initial_paths: Vec::new(),
+            intent: LaunchIntent::OpenHub,
             silent: std::env::var("VETRA_TEST_SILENT").as_deref() == Ok("1"),
             enable_mpv: std::env::var("VETRA_NO_MPV").as_deref() != Ok("1"),
         }
@@ -64,34 +214,82 @@ pub enum CliAction {
     PrintVersion,
 }
 
+pub fn classify_activation<I, S>(args: I, cwd: Option<&Path>) -> Result<CliAction, String>
+where
+    I: IntoIterator<Item = S>,
+    S: Into<String>,
+{
+    let mut cfg = LaunchConfig::default();
+    let mut targets = Vec::new();
+    let mut subtitles = Vec::new();
+    let mut iter = args.into_iter().map(Into::into);
+    let mut positional_only = false;
+
+    while let Some(arg) = iter.next() {
+        if !positional_only {
+            if arg == "--" {
+                positional_only = true;
+                continue;
+            }
+            if arg == "-data-dir" || arg == "--data-dir" {
+                let val = iter
+                    .next()
+                    .ok_or_else(|| format!("{arg} 需要指定状态目录路径"))?;
+                cfg.data_dir = PathBuf::from(val);
+                continue;
+            }
+            if let Some(val) = arg
+                .strip_prefix("--data-dir=")
+                .or_else(|| arg.strip_prefix("-data-dir="))
+            {
+                cfg.data_dir = PathBuf::from(val);
+                continue;
+            }
+            if arg == "-h" || arg == "--help" {
+                return Ok(CliAction::PrintHelp);
+            }
+            if arg == "-V" || arg == "--version" {
+                return Ok(CliAction::PrintVersion);
+            }
+        }
+
+        let Some(mut path) = file_uri_to_path(&arg) else {
+            continue;
+        };
+        if path.is_relative()
+            && let Some(base) = cwd
+        {
+            path = base.join(path);
+        }
+        if is_subtitle(&path) {
+            subtitles.push(path);
+        } else {
+            targets.push(path);
+        }
+    }
+
+    cfg.intent = match (
+        NonEmptyPaths::from_vec(targets),
+        NonEmptyPaths::from_vec(subtitles),
+    ) {
+        (Some(targets), subs) => LaunchIntent::PlayTargets {
+            targets,
+            subtitles: subs.map(NonEmptyPaths::into_vec).unwrap_or_default(),
+        },
+        (None, Some(subtitles)) => LaunchIntent::AttachSubtitles(subtitles),
+        (None, None) => LaunchIntent::OpenHub,
+    };
+
+    Ok(CliAction::Run(cfg))
+}
+
 impl LaunchConfig {
     pub fn parse_args<I, S>(args: I) -> Result<CliAction, String>
     where
         I: IntoIterator<Item = S>,
         S: Into<String>,
     {
-        let mut cfg = Self::default();
-        let mut iter = args.into_iter().map(Into::into);
-        while let Some(arg) = iter.next() {
-            if arg == "-data-dir" || arg == "--data-dir" {
-                let val = iter
-                    .next()
-                    .ok_or_else(|| format!("{arg} 需要指定状态目录路径"))?;
-                cfg.data_dir = PathBuf::from(val);
-            } else if let Some(val) = arg
-                .strip_prefix("--data-dir=")
-                .or_else(|| arg.strip_prefix("-data-dir="))
-            {
-                cfg.data_dir = PathBuf::from(val);
-            } else if arg == "-h" || arg == "--help" {
-                return Ok(CliAction::PrintHelp);
-            } else if arg == "-V" || arg == "--version" {
-                return Ok(CliAction::PrintVersion);
-            } else {
-                cfg.initial_paths.push(PathBuf::from(arg));
-            }
-        }
-        Ok(CliAction::Run(cfg))
+        classify_activation(args, None)
     }
 
     pub fn from_args<I, S>(args: I) -> Result<Self, String>
@@ -99,7 +297,8 @@ impl LaunchConfig {
         I: IntoIterator<Item = S>,
         S: Into<String>,
     {
-        match Self::parse_args(args)? {
+        let cwd = std::env::current_dir().ok();
+        match classify_activation(args, cwd.as_deref())? {
             CliAction::Run(cfg) => Ok(cfg),
             CliAction::PrintHelp => {
                 println!("{HELP_TEXT}");
@@ -357,13 +556,13 @@ pub fn jpeg_data_uri(bytes: &[u8]) -> SharedString {
 
 #[derive(Clone)]
 pub struct VetraController {
-    pub page: Signal<SharedString>,
+    pub route: Signal<AppRoute>,
     pub scroll_top_tick: Signal<u64>,
     pub play_toggle_tick: Signal<u64>,
     pub query: Signal<SharedString>,
     pub items: Signal<Vec<Media>>,
-    pub current: Signal<Option<String>>,
-    pub queue: Signal<Vec<String>>,
+    pub current: Signal<Option<PlayItem>>,
+    pub queue: Signal<Vec<PlayItem>>,
     pub queue_visible: Signal<bool>,
     pub tracks_visible: Signal<bool>,
     pub repeat: Signal<bool>,
@@ -384,12 +583,14 @@ pub struct VetraController {
     pub settings: Signal<AppSettings>,
     pub settings_tab: Signal<SharedString>,
 
-    pub startup_error: Option<String>,
     pub data_dir: PathBuf,
     enable_mpv: bool,
+    root_owner: Owner,
 
-    library: Rc<RefCell<Library>>,
+    library: Rc<RefCell<LibraryStore>>,
     settings_store: Rc<RefCell<AppSettings>>,
+    volume_dirty: Rc<RefCell<bool>>,
+    pending_subtitles: Rc<RefCell<Option<PendingSubtitles>>>,
     theme_watch_task: Rc<RefCell<Option<Spawned<()>>>>,
     bridge: PlayerBridge,
     preview_bridge: PreviewSurfaceBridge,
@@ -406,49 +607,19 @@ pub struct VetraController {
 
 impl VetraController {
     pub fn new(cfg: LaunchConfig, win_ref: WindowRef) -> Self {
-        let migration_error = if cfg.data_dir == default_data_dir() {
-            match migrate_legacy_data_dir(&cfg.data_dir) {
-                Ok(true) => {
-                    log::info!(
-                        "migrated legacy state directory into {}",
-                        cfg.data_dir.display()
-                    );
-                    None
-                }
-                Ok(false) => None,
-                Err(err) => Some(err),
-            }
-        } else {
-            None
-        };
-
-        let lib_file = cfg.data_dir.join("library.json");
-        let (lib, startup_error) = if let Some(err) = migration_error {
-            // Never create an empty library.json when legacy migration failed.
-            let fallback = serde_json::from_str::<Library>(r#"{"items":[],"volume":80}"#)
-                .expect("valid default json");
-            (fallback, Some(err))
-        } else {
-            match Library::load(&lib_file) {
-                Ok(lib) => (lib, None),
-                Err(err) => {
-                    // Never overwrite a corrupt library.json: keep an unbacked in-memory state.
-                    let fallback = serde_json::from_str::<Library>(r#"{"items":[],"volume":80}"#)
-                        .expect("valid default json");
-                    (fallback, Some(err))
-                }
-            }
-        };
-
-        let initial_items = lib.items.clone();
-        let initial_vol = lib.volume;
         let settings_file = cfg.data_dir.join("settings.json");
         let (initial_settings, settings_error) = match AppSettings::load(&settings_file) {
             Ok(settings) => (settings, None),
             Err(err) => (AppSettings::default(), Some(err)),
         };
         let initial_theme = initial_settings.theme;
-        let has_library_folders = !initial_settings.library_folders.is_empty();
+        let initial_vol = initial_settings.clamped_volume().unwrap_or(80.0);
+        let initial_route = match &cfg.intent {
+            LaunchIntent::PlayTargets { .. } => AppRoute::FocusedPlayer,
+            LaunchIntent::OpenHub | LaunchIntent::AttachSubtitles(_) => {
+                AppRoute::Hub(HubPage::Library(LibraryTab::All))
+            }
+        };
 
         let bridge = PlayerBridge::new(cfg.silent, initial_vol, cfg.enable_mpv);
         set_active_bridge(Some(bridge.clone()));
@@ -462,11 +633,11 @@ impl VetraController {
         };
 
         let ctrl = Self {
-            page: signal(SharedString::from("视频库")),
+            route: signal(initial_route),
             scroll_top_tick: signal(0),
             play_toggle_tick: signal(0),
             query: signal(SharedString::from("")),
-            items: signal(initial_items),
+            items: signal(Vec::new()),
             current: signal(None),
             queue: signal(Vec::new()),
             queue_visible: signal(false),
@@ -487,11 +658,15 @@ impl VetraController {
             seek_bounds: signal(Bounds::default()),
             settings: signal(initial_settings.clone()),
             settings_tab: signal(SharedString::from("基础")),
-            startup_error: startup_error.clone(),
             data_dir: cfg.data_dir.clone(),
             enable_mpv: cfg.enable_mpv,
-            library: Rc::new(RefCell::new(lib)),
+            root_owner: Owner::current(),
+            library: Rc::new(RefCell::new(LibraryStore::Unloaded {
+                data_dir: cfg.data_dir,
+            })),
             settings_store: Rc::new(RefCell::new(initial_settings)),
+            volume_dirty: Rc::new(RefCell::new(false)),
+            pending_subtitles: Rc::new(RefCell::new(None)),
             theme_watch_task: Rc::new(RefCell::new(None)),
             bridge,
             preview_bridge,
@@ -506,26 +681,127 @@ impl VetraController {
             win_ref: Rc::new(RefCell::new(Some(win_ref))),
         };
 
-        if let Some(err) = startup_error {
-            eprintln!("{err}");
-            ui::toast(Toast::new("媒体库读取失败").description(err).error());
-        }
         if let Some(err) = settings_error {
             eprintln!("{err}");
             ui::toast(Toast::new("设置读取失败").description(err).warning());
         }
 
         ctrl.apply_theme_mode(initial_theme);
-        ctrl.preload_cached_thumbnails();
         ctrl.start_pump();
 
-        if !cfg.initial_paths.is_empty() {
-            ctrl.import_paths(cfg.initial_paths, true);
-        } else if has_library_folders {
-            ctrl.rescan_library_folders_inner(false);
+        match cfg.intent {
+            LaunchIntent::OpenHub => {
+                ctrl.ensure_library_loaded();
+            }
+            LaunchIntent::AttachSubtitles(_) => {
+                ctrl.ensure_library_loaded();
+                ui::toast(Toast::new("请先打开视频后再加载外挂字幕").info());
+            }
+            LaunchIntent::PlayTargets { targets, subtitles } => {
+                ctrl.open_external_targets(targets.into_vec(), subtitles);
+            }
         }
 
         ctrl
+    }
+
+    pub fn is_focused_player(&self) -> bool {
+        self.route.get_untracked().is_focused_player()
+    }
+
+    pub fn is_player_active(&self) -> bool {
+        self.route.get_untracked().is_player_active()
+    }
+
+    pub fn current_library_tab(&self) -> Option<LibraryTab> {
+        self.route.get_untracked().library_tab()
+    }
+
+    pub fn ensure_library_loaded(&self) {
+        let data_dir = {
+            let store = self.library.borrow();
+            match &*store {
+                LibraryStore::Unloaded { data_dir } => data_dir.clone(),
+                LibraryStore::Loaded(_) | LibraryStore::Failed => return,
+            }
+        };
+
+        let migration_error = if data_dir == default_data_dir() {
+            match migrate_legacy_data_dir(&data_dir) {
+                Ok(true) => {
+                    log::info!(
+                        "migrated legacy state directory into {}",
+                        data_dir.display()
+                    );
+                    None
+                }
+                Ok(false) => None,
+                Err(err) => Some(err),
+            }
+        } else {
+            None
+        };
+
+        let lib_file = data_dir.join("library.json");
+        let load_res = if let Some(err) = migration_error {
+            Err(err)
+        } else {
+            Library::load(&lib_file)
+        };
+
+        match load_res {
+            Ok(lib) => {
+                let initial_items = lib.items.clone();
+                let lib_vol = lib.volume.clamp(0.0, 100.0);
+                let has_library_folders = !self.settings_store.borrow().library_folders.is_empty();
+
+                *self.library.borrow_mut() = LibraryStore::Loaded(lib);
+                self.items.set(initial_items);
+
+                if self.settings_store.borrow().volume.is_none() {
+                    let snapshot = {
+                        let mut store = self.settings_store.borrow_mut();
+                        store.set_volume(lib_vol);
+                        store.clone()
+                    };
+                    self.settings.set(snapshot);
+                    if !*self.volume_dirty.borrow() {
+                        self.player_state.update(|s| s.volume = lib_vol);
+                        self.bridge.set_volume(lib_vol);
+                    }
+                }
+
+                self.preload_cached_thumbnails();
+
+                if has_library_folders {
+                    self.rescan_library_folders_inner(false);
+                }
+            }
+            Err(err) => {
+                eprintln!("{err}");
+                *self.library.borrow_mut() = LibraryStore::Failed;
+                ui::toast(Toast::new("媒体库读取失败").description(err).error());
+            }
+        }
+    }
+
+    pub fn enter_hub(&self) {
+        self.ensure_library_loaded();
+        self.navigate_hub(HubPage::Library(LibraryTab::All));
+    }
+
+    pub fn back_to_library(&self) {
+        self.navigate_hub(HubPage::Library(LibraryTab::All));
+    }
+
+    /// Spawns a controller-lifetime task under the window's root reactive
+    /// `Owner`, so shell/page transitions never cancel in-flight rescans,
+    /// imports, or decoders started from an unmounting button subtree.
+    fn spawn_root<T: 'static>(
+        &self,
+        future: impl std::future::Future<Output = T> + 'static,
+    ) -> Spawned<T> {
+        self.root_owner.run(|| spawn(future))
     }
 
     fn preload_cached_thumbnails(&self) {
@@ -560,7 +836,7 @@ impl VetraController {
         let thumbs_sig = self.thumbs;
         let pending = Rc::clone(&self.pending_thumbs);
 
-        spawn(async move {
+        drop(self.spawn_root(async move {
             let result: Result<Option<SharedString>, DecodeError> = blocking(move || {
                 limiter.acquire();
                 let out = (|| {
@@ -600,7 +876,7 @@ impl VetraController {
                 }
                 _ => {}
             }
-        });
+        }));
     }
 
     fn start_pump(&self) {
@@ -611,7 +887,7 @@ impl VetraController {
     }
 
     fn tick(&self) {
-        if self.page.get_untracked().as_ref() != "正在播放" {
+        if !self.is_player_active() {
             if self.preview_visible.get_untracked() {
                 self.hide_seek_preview();
             }
@@ -634,12 +910,33 @@ impl VetraController {
             self.player_state.set(snap.state.clone());
         }
 
-        if let Some(curr_path) = self.current.get_untracked() {
+        if let Some(curr) = self.current.get_untracked() {
+            if snap.state.loaded {
+                let pending = {
+                    let mut slot = self.pending_subtitles.borrow_mut();
+                    if slot
+                        .as_ref()
+                        .is_some_and(|pending| pending.target_path == curr.path)
+                    {
+                        slot.take().map(|pending| pending.files)
+                    } else {
+                        None
+                    }
+                };
+                if let Some(subs) = pending {
+                    for sub in subs {
+                        if let Some(sub_str) = sub.to_str() {
+                            self.bridge.add_subtitle(sub_str.to_owned());
+                        }
+                    }
+                }
+            }
+
             self.ingest_played_frames();
             self.sync_progress_in_memory(&snap.state);
 
             if snap.state.loaded && snap.state.duration > 0.0 {
-                self.maybe_start_presampling(&curr_path, snap.state.duration);
+                self.maybe_start_presampling(&curr.path, snap.state.duration);
             }
 
             if snap.state.ended && !*self.ended_latched.borrow() {
@@ -657,23 +954,26 @@ impl VetraController {
     }
 
     fn sync_progress_in_memory(&self, state: &MpvState) {
-        let mut lib = self.library.borrow_mut();
-        lib.volume = state.volume;
+        let mut store = self.library.borrow_mut();
+        let LibraryStore::Loaded(library) = &mut *store else {
+            return;
+        };
+        library.volume = state.volume;
         let Some(curr) = self.current.get_untracked() else {
             return;
         };
         if !state.loaded {
             return;
         }
-        if let Some(item) = lib.find_mut(&curr) {
+        if let Some(item) = library.find_mut(&curr.path) {
             let new_pos = if state.ended { 0.0 } else { state.position };
             let changed = (item.position - new_pos).abs() >= 1.0
                 || (item.duration - state.duration).abs() >= 0.5;
             item.position = new_pos;
             item.duration = state.duration;
             if changed {
-                let snapshot = lib.items.clone();
-                drop(lib);
+                let snapshot = library.items.clone();
+                drop(store);
                 self.items.set(snapshot);
             }
         }
@@ -682,24 +982,40 @@ impl VetraController {
     pub fn save(&self) {
         let state = self.player_state.get_untracked();
         self.sync_progress_in_memory(&state);
-        if let Err(err) = self.library.borrow().save() {
-            ui::toast(Toast::new("保存失败").description(err).error());
+        {
+            let store = self.library.borrow();
+            if let LibraryStore::Loaded(library) = &*store
+                && let Err(err) = library.save()
+            {
+                ui::toast(Toast::new("保存失败").description(err).error());
+            }
+        }
+        if *self.volume_dirty.borrow() {
+            let snapshot = {
+                let store = self.settings_store.borrow();
+                if let Err(err) = store.save() {
+                    ui::toast(Toast::new("保存设置失败").description(err).error());
+                }
+                store.clone()
+            };
+            *self.volume_dirty.borrow_mut() = false;
+            self.settings.set(snapshot);
         }
         *self.last_save.borrow_mut() = Instant::now();
     }
 
-    pub fn navigate(&self, target: &str) {
-        let target_str: SharedString = target.to_owned().into();
-        if target != "正在播放" {
+    pub fn navigate_hub(&self, target: HubPage) {
+        if target != HubPage::Player {
             self.hide_seek_preview();
             if self.scrub_position.get_untracked().is_some() {
                 self.scrub_position.set(None);
             }
         }
-        if self.page.get_untracked() != target_str {
+        let next_route = AppRoute::Hub(target);
+        if self.route.get_untracked() != next_route {
             self.exit_manage_mode();
-            self.page.set(target_str);
-            if target != "正在播放" && target != "设置" && !self.query.get_untracked().is_empty() {
+            self.route.set(next_route);
+            if matches!(target, HubPage::Library(_)) && !self.query.get_untracked().is_empty() {
                 self.query.set("".into());
             }
         } else {
@@ -708,68 +1024,80 @@ impl VetraController {
     }
 
     pub fn filtered_items(&self) -> Vec<Media> {
-        let page = self.page.get();
-        self.filtered_items_for(page.as_ref())
+        let tab = self.route.get().library_tab().unwrap_or(LibraryTab::All);
+        self.filtered_items_for(tab)
     }
 
-    pub fn filtered_items_for(&self, page: &str) -> Vec<Media> {
+    pub fn filtered_items_for(&self, tab: LibraryTab) -> Vec<Media> {
         let q = self.query.get().to_lowercase();
         let mut list: Vec<Media> = self.items.with(|items| {
             items
                 .iter()
-                .filter(|item| Self::matches_filter(item, page, &q))
+                .filter(|item| Self::matches_filter(item, tab, &q))
                 .cloned()
                 .collect()
         });
 
-        if page == "最近播放" {
+        if tab == LibraryTab::Recent {
             list.sort_by_key(|a| std::cmp::Reverse(a.last_played));
         }
         list
     }
 
-    pub fn has_filtered_items_for(&self, page: &str) -> bool {
+    pub fn has_filtered_items_for(&self, tab: LibraryTab) -> bool {
         let q = self.query.get().to_lowercase();
         self.items
-            .with(|items| items.iter().any(|item| Self::matches_filter(item, page, &q)))
+            .with(|items| items.iter().any(|item| Self::matches_filter(item, tab, &q)))
     }
 
-    fn matches_filter(item: &Media, page: &str, query_lower: &str) -> bool {
-        if page == "收藏" && !item.favorite {
-            return false;
+    fn matches_filter(item: &Media, tab: LibraryTab, query_lower: &str) -> bool {
+        match tab {
+            LibraryTab::Favorites if !item.favorite => return false,
+            LibraryTab::Recent if item.last_played.is_none() => return false,
+            _ => {}
         }
-        if page == "最近播放" && item.last_played.is_none() {
-            return false;
-        }
-        if !query_lower.is_empty() && !item.title.to_lowercase().contains(query_lower) {
-            return false;
-        }
-        true
+        query_lower.is_empty() || item.title.to_lowercase().contains(query_lower)
     }
 
-    pub fn play(&self, path: &str) {
+    pub fn play_item(&self, item: PlayItem) {
         self.save();
         let (title, start_pos, updated_items) = {
-            let mut lib = self.library.borrow_mut();
-            let Some(item) = lib.find_mut(path) else {
-                return;
-            };
-            let mut pos = item.position;
-            if item.duration > 0.0 && pos >= item.duration - 3.0 {
-                pos = 0.0;
+            let mut store = self.library.borrow_mut();
+            if let LibraryStore::Loaded(library) = &mut *store
+                && let Some(media) = library.find_mut(&item.path)
+            {
+                let mut pos = media.position;
+                if media.duration > 0.0 && pos >= media.duration - 3.0 {
+                    pos = 0.0;
+                }
+                media.last_played = Some(Utc::now());
+                let title = media.title.clone();
+                let items = library.items.clone();
+                let _ = library.save();
+                (title, pos, Some(items))
+            } else {
+                (item.title.clone(), 0.0, None)
             }
-            item.last_played = Some(Utc::now());
-            let title = item.title.clone();
-            let items = lib.items.clone();
-            let _ = lib.save();
-            (title, pos, items)
         };
 
-        self.items.set(updated_items);
-        let now_stamp = CachedFileStamp::read(path);
+        if let Some(items) = updated_items {
+            self.items.set(items);
+        }
+
+        let resolved = PlayItem {
+            path: item.path,
+            title,
+        };
+        let now_stamp = CachedFileStamp::read(&resolved.path);
         {
             let mut tracker = self.preview_tracker.borrow_mut();
-            if self.current.get_untracked().as_deref() != Some(path) || tracker.stamp != now_stamp
+            if self
+                .current
+                .get_untracked()
+                .as_ref()
+                .map(|c| c.path.as_str())
+                != Some(resolved.path.as_str())
+                || tracker.stamp != now_stamp
             {
                 tracker.reset_all();
                 tracker.stamp = now_stamp;
@@ -779,34 +1107,134 @@ impl VetraController {
         self.hide_seek_preview();
         self.scrub_position.set(None);
         *self.ended_latched.borrow_mut() = false;
-        self.current.set(Some(path.to_owned()));
+        self.current.set(Some(resolved.clone()));
         self.queue.update(|q| {
-            if !q.iter().any(|p| p == path) {
-                q.push(path.to_owned());
+            if !q.iter().any(|p| p.path == resolved.path) {
+                q.push(resolved.clone());
             }
         });
-        self.page.set("正在播放".into());
+        if matches!(self.route.get_untracked(), AppRoute::Hub(_)) {
+            self.route.set(AppRoute::Hub(HubPage::Player));
+        }
 
         if let Some(win) = self.win_ref.borrow().as_ref() {
             let mut attrs = WindowAttributes::default();
-            attrs.title = Some(format!("{title} — Vetra"));
+            attrs.title = Some(format!("{} — Vetra", resolved.title));
             win.set(attrs);
         }
 
-        self.bridge.open(path.to_owned(), start_pos);
-        self.start_prewarm(path);
+        self.bridge.open(resolved.path.clone(), start_pos);
+        self.start_prewarm(&resolved.path);
+    }
+
+    pub fn play(&self, path: &str) {
+        let item = {
+            let store = self.library.borrow();
+            if let LibraryStore::Loaded(library) = &*store
+                && let Some(media) = library.find(path)
+            {
+                Some(PlayItem::from_media(media))
+            } else {
+                None
+            }
+        }
+        .or_else(|| {
+            self.queue
+                .get_untracked()
+                .into_iter()
+                .find(|p| p.path == path)
+        })
+        .unwrap_or_else(|| PlayItem::external(Path::new(path)));
+        self.play_item(item);
     }
 
     pub fn play_from_filtered(&self, path: &str) {
-        let paths: Vec<String> = self
+        let items: Vec<PlayItem> = self
             .filtered_items()
             .into_iter()
-            .map(|m| m.path)
+            .map(|m| PlayItem::from_media(&m))
             .collect();
-        if !paths.is_empty() {
-            self.queue.set(paths);
+        if !items.is_empty() {
+            self.queue.set(items);
         }
         self.play(path);
+    }
+
+    fn open_external_targets(&self, targets: Vec<PathBuf>, subtitles: Vec<PathBuf>) {
+        if targets.is_empty() {
+            ui::toast(Toast::new("没有找到支持的视频文件").warning());
+            return;
+        }
+        let has_dir = targets.iter().any(|p| p.is_dir());
+        if !has_dir {
+            let mut items = Vec::new();
+            let mut seen = HashSet::new();
+            for path in &targets {
+                if fs::metadata(path).is_ok_and(|m| m.is_file()) && is_video(path) {
+                    let item = PlayItem::external(path);
+                    if seen.insert(item.path.clone()) {
+                        items.push(item);
+                    }
+                }
+            }
+            if items.is_empty() {
+                ui::toast(Toast::new("没有找到支持的视频文件").warning());
+                return;
+            }
+            let first = items[0].clone();
+            self.queue.set(items);
+            if !subtitles.is_empty() {
+                *self.pending_subtitles.borrow_mut() = Some(PendingSubtitles {
+                    target_path: first.path.clone(),
+                    files: subtitles,
+                });
+            } else {
+                *self.pending_subtitles.borrow_mut() = None;
+            }
+            self.play_item(first);
+            return;
+        }
+
+        if self.busy.get_untracked() {
+            ui::toast(Toast::new("正在扫描，请稍候").info());
+            return;
+        }
+        self.busy.set(true);
+        let this = self.clone();
+        drop(self.spawn_root(async move {
+            let res = blocking(move || discover(&targets))
+                .await
+                .unwrap_or_else(|e| Err(format!("扫描任务异常：{e}")));
+            this.busy.set(false);
+            match res {
+                Ok(found) if found.is_empty() => {
+                    ui::toast(Toast::new("没有找到支持的视频文件").warning());
+                }
+                Ok(found) => {
+                    let items: Vec<PlayItem> = found
+                        .into_iter()
+                        .map(|m| PlayItem {
+                            path: m.path,
+                            title: m.title,
+                        })
+                        .collect();
+                    let first = items[0].clone();
+                    this.queue.set(items);
+                    if !subtitles.is_empty() {
+                        *this.pending_subtitles.borrow_mut() = Some(PendingSubtitles {
+                            target_path: first.path.clone(),
+                            files: subtitles,
+                        });
+                    } else {
+                        *this.pending_subtitles.borrow_mut() = None;
+                    }
+                    this.play_item(first);
+                }
+                Err(err) => {
+                    ui::toast(Toast::new("打开失败").description(err).error());
+                }
+            }
+        }));
     }
 
     pub fn toggle_play(&self) {
@@ -839,6 +1267,7 @@ impl VetraController {
         self.scrub_position.set(None);
         self.preview_tracker.borrow_mut().reset_all();
         self.preview_bridge.set_frame(None);
+        *self.pending_subtitles.borrow_mut() = None;
         *self.ended_latched.borrow_mut() = false;
         self.bridge.stop();
         self.player_state.update(|s| {
@@ -861,7 +1290,7 @@ impl VetraController {
         let Some(curr) = self.current.get_untracked() else {
             return;
         };
-        let Some(idx) = queue.iter().position(|p| p == &curr) else {
+        let Some(idx) = queue.iter().position(|p| p.path == curr.path) else {
             return;
         };
         if queue.is_empty() {
@@ -873,8 +1302,8 @@ impl VetraController {
             idx as isize + delta
         };
         if target >= 0 && (target as usize) < queue.len() {
-            let next_path = queue[target as usize].clone();
-            self.play(&next_path);
+            let next_item = queue[target as usize].clone();
+            self.play_item(next_item);
         }
     }
 
@@ -967,7 +1396,11 @@ impl VetraController {
     pub fn set_volume(&self, volume: f64) {
         let clamped = volume.clamp(0.0, 100.0);
         self.player_state.update(|s| s.volume = clamped);
-        self.library.borrow_mut().volume = clamped;
+        self.settings_store.borrow_mut().set_volume(clamped);
+        *self.volume_dirty.borrow_mut() = true;
+        if let LibraryStore::Loaded(library) = &mut *self.library.borrow_mut() {
+            library.volume = clamped;
+        }
         self.bridge.set_volume(clamped);
     }
 
@@ -989,12 +1422,15 @@ impl VetraController {
     }
 
     pub fn toggle_favorite(&self, path: &str) {
-        let mut lib = self.library.borrow_mut();
-        if let Some(item) = lib.find_mut(path) {
+        let mut store = self.library.borrow_mut();
+        let LibraryStore::Loaded(library) = &mut *store else {
+            return;
+        };
+        if let Some(item) = library.find_mut(path) {
             item.favorite = !item.favorite;
-            let snapshot = lib.items.clone();
-            let save_res = lib.save();
-            drop(lib);
+            let snapshot = library.items.clone();
+            let save_res = library.save();
+            drop(store);
             self.items.set(snapshot);
             if let Err(err) = save_res {
                 ui::toast(Toast::new("保存收藏失败").description(err).error());
@@ -1003,24 +1439,40 @@ impl VetraController {
     }
 
     pub fn enqueue(&self, path: &str) {
+        let item = {
+            let store = self.library.borrow();
+            if let LibraryStore::Loaded(library) = &*store
+                && let Some(media) = library.find(path)
+            {
+                PlayItem::from_media(media)
+            } else {
+                PlayItem::external(Path::new(path))
+            }
+        };
         self.queue.update(|q| {
-            if !q.iter().any(|p| p == path) {
-                q.push(path.to_owned());
+            if !q.iter().any(|p| p.path == item.path) {
+                q.push(item);
             }
         });
         ui::toast(Toast::new("已加入播放队列").info());
     }
 
     pub fn remove_from_queue(&self, path: &str) {
-        if self.current.get_untracked().as_deref() == Some(path) {
+        if self
+            .current
+            .get_untracked()
+            .as_ref()
+            .map(|c| c.path.as_str())
+            == Some(path)
+        {
             return;
         }
-        self.queue.update(|q| q.retain(|p| p != path));
+        self.queue.update(|q| q.retain(|p| p.path != path));
     }
 
     pub fn enter_manage_mode(&self) {
-        let page = self.page.get_untracked();
-        if self.filtered_items_untracked(page.as_ref()).is_empty() {
+        let tab = self.current_library_tab().unwrap_or(LibraryTab::All);
+        if self.filtered_items_untracked(tab).is_empty() {
             return;
         }
         self.selected_paths.set(HashSet::new());
@@ -1041,7 +1493,13 @@ impl VetraController {
     }
 
     pub fn toggle_select(&self, path: &str) {
-        if self.current.get_untracked().as_deref() == Some(path) {
+        if self
+            .current
+            .get_untracked()
+            .as_ref()
+            .map(|c| c.path.as_str())
+            == Some(path)
+        {
             return;
         }
         self.selected_paths.update(|set| {
@@ -1051,22 +1509,24 @@ impl VetraController {
         });
     }
 
-    pub fn selectable_paths_for(&self, page: &str) -> Vec<String> {
+    pub fn selectable_paths_for(&self, tab: LibraryTab) -> Vec<String> {
         let curr = self.current.get();
-        self.filtered_items_for(page)
+        let curr_path = curr.as_ref().map(|c| c.path.as_str());
+        self.filtered_items_for(tab)
             .into_iter()
-            .filter(|item| curr.as_deref() != Some(item.path.as_str()))
+            .filter(|item| curr_path != Some(item.path.as_str()))
             .map(|item| item.path)
             .collect()
     }
 
     pub fn toggle_select_all(&self) {
-        let page = self.page.get_untracked();
+        let tab = self.current_library_tab().unwrap_or(LibraryTab::All);
         let curr = self.current.get_untracked();
+        let curr_path = curr.as_ref().map(|c| c.path.as_str());
         let selectable: Vec<String> = self
-            .filtered_items_untracked(page.as_ref())
+            .filtered_items_untracked(tab)
             .into_iter()
-            .filter(|item| curr.as_deref() != Some(item.path.as_str()))
+            .filter(|item| curr_path != Some(item.path.as_str()))
             .map(|item| item.path)
             .collect();
         if selectable.is_empty() {
@@ -1093,23 +1553,23 @@ impl VetraController {
         if selected.is_empty() {
             return;
         }
-        let page = self.page.get_untracked();
-        let mut ordered: Vec<String> = self
-            .filtered_items_untracked(page.as_ref())
+        let tab = self.current_library_tab().unwrap_or(LibraryTab::All);
+        let mut ordered: Vec<PlayItem> = self
+            .filtered_items_untracked(tab)
             .into_iter()
             .filter(|item| selected.contains(&item.path))
-            .map(|item| item.path)
+            .map(|item| PlayItem::from_media(&item))
             .collect();
         for path in &selected {
-            if !ordered.contains(path) {
-                ordered.push(path.clone());
+            if !ordered.iter().any(|item| &item.path == path) {
+                ordered.push(PlayItem::external(Path::new(path)));
             }
         }
         let mut added = 0usize;
         self.queue.update(|q| {
-            for path in ordered {
-                if !q.iter().any(|existing| existing == &path) {
-                    q.push(path);
+            for item in ordered {
+                if !q.iter().any(|existing| existing.path == item.path) {
+                    q.push(item);
                     added += 1;
                 }
             }
@@ -1129,7 +1589,13 @@ impl VetraController {
     }
 
     pub fn remove_from_library(&self, path: &str) {
-        if self.current.get_untracked().as_deref() == Some(path) {
+        if self
+            .current
+            .get_untracked()
+            .as_ref()
+            .map(|c| c.path.as_str())
+            == Some(path)
+        {
             ui::toast(Toast::new("正在播放的视频无法移除").info());
             return;
         }
@@ -1139,11 +1605,12 @@ impl VetraController {
 
     pub fn remove_selected_from_library(&self) {
         let curr = self.current.get_untracked();
+        let curr_path = curr.as_ref().map(|c| c.path.as_str());
         let targets: HashSet<String> = self
             .selected_paths
             .get_untracked()
             .into_iter()
-            .filter(|p| curr.as_deref() != Some(p.as_str()))
+            .filter(|p| curr_path != Some(p.as_str()))
             .collect();
         self.confirm_batch_remove.set(false);
         if targets.is_empty() {
@@ -1159,10 +1626,13 @@ impl VetraController {
             return;
         }
         let (removed, snapshot, save_res) = {
-            let mut lib = self.library.borrow_mut();
-            let removed = lib.remove_paths(targets);
-            let snapshot = lib.items.clone();
-            let save_res = lib.save();
+            let mut store = self.library.borrow_mut();
+            let LibraryStore::Loaded(library) = &mut *store else {
+                return;
+            };
+            let removed = library.remove_paths(targets);
+            let snapshot = library.items.clone();
+            let save_res = library.save();
             (removed, snapshot, save_res)
         };
         if removed.is_empty() {
@@ -1172,7 +1642,8 @@ impl VetraController {
         let removed_thumb_keys: Vec<String> = removed.iter().map(thumbnail_key).collect();
 
         self.items.set(snapshot);
-        self.queue.update(|q| q.retain(|p| !removed_paths.contains(p)));
+        self.queue
+            .update(|q| q.retain(|p| !removed_paths.contains(&p.path)));
         self.selected_paths
             .update(|set| set.retain(|p| !removed_paths.contains(p)));
         self.thumbs.update(|map| {
@@ -1194,33 +1665,22 @@ impl VetraController {
         }
 
         if self.manage_mode.get_untracked() {
-            let page = self.page.get_untracked();
-            if self.filtered_items_untracked(page.as_ref()).is_empty() {
+            let tab = self.current_library_tab().unwrap_or(LibraryTab::All);
+            if self.filtered_items_untracked(tab).is_empty() {
                 self.exit_manage_mode();
             }
         }
     }
 
-    fn filtered_items_untracked(&self, page: &str) -> Vec<Media> {
+    fn filtered_items_untracked(&self, tab: LibraryTab) -> Vec<Media> {
         let q = self.query.get_untracked().to_lowercase();
         let mut list: Vec<Media> = self
             .items
             .get_untracked()
             .into_iter()
-            .filter(|item| {
-                if page == "收藏" && !item.favorite {
-                    return false;
-                }
-                if page == "最近播放" && item.last_played.is_none() {
-                    return false;
-                }
-                if !q.is_empty() && !item.title.to_lowercase().contains(&q) {
-                    return false;
-                }
-                true
-            })
+            .filter(|item| Self::matches_filter(item, tab, &q))
             .collect();
-        if page == "最近播放" {
+        if tab == LibraryTab::Recent {
             list.sort_by_key(|a| std::cmp::Reverse(a.last_played));
         }
         list
@@ -1229,8 +1689,8 @@ impl VetraController {
     pub fn toggle_fullscreen(&self) {
         let next = !self.fullscreen.get_untracked();
         self.fullscreen.set(next);
-        if next {
-            self.page.set("正在播放".into());
+        if next && matches!(self.route.get_untracked(), AppRoute::Hub(_)) {
+            self.route.set(AppRoute::Hub(HubPage::Player));
         }
         if let Some(win) = self.win_ref.borrow().as_ref() {
             win.set_mode(if next {
@@ -1272,7 +1732,7 @@ impl VetraController {
             return;
         }
         let this = self.clone();
-        spawn(async move {
+        drop(self.spawn_root(async move {
             let dialog = if folders {
                 OpenDialog::folders().title("添加视频文件夹")
             } else {
@@ -1283,24 +1743,38 @@ impl VetraController {
             };
             match pick_paths(dialog).await {
                 Ok(Some(paths)) if !paths.is_empty() => {
-                    this.import_paths(paths, !folders);
+                    if this.is_focused_player() {
+                        this.open_external_targets(paths, Vec::new());
+                    } else {
+                        this.import_paths(paths, !folders);
+                    }
                 }
                 Ok(_) => {}
                 Err(err) => {
                     ui::toast(Toast::new("打开文件选择器失败").description(err).error());
                 }
             }
-        });
+        }));
     }
 
     pub fn import_paths(&self, paths: Vec<PathBuf>, auto_play: bool) {
+        self.import_paths_with_subtitles(paths, Vec::new(), auto_play);
+    }
+
+    fn import_paths_with_subtitles(
+        &self,
+        paths: Vec<PathBuf>,
+        subtitles: Vec<PathBuf>,
+        auto_play: bool,
+    ) {
+        self.ensure_library_loaded();
         if self.busy.get_untracked() {
             ui::toast(Toast::new("正在导入，请稍候").info());
             return;
         }
         self.busy.set(true);
         let this = self.clone();
-        spawn(async move {
+        drop(self.spawn_root(async move {
             let res = blocking(move || discover(&paths))
                 .await
                 .unwrap_or_else(|e| Err(format!("扫描任务异常：{e}")));
@@ -1311,25 +1785,39 @@ impl VetraController {
                 }
                 Ok(found) => {
                     let count = found.len();
-                    let first_path = found[0].path.clone();
-                    let new_queue: Vec<String> = found.iter().map(|m| m.path.clone()).collect();
+                    let new_queue: Vec<PlayItem> = found.iter().map(PlayItem::from_media).collect();
+                    let first_item = new_queue[0].clone();
                     let merged = {
-                        let mut lib = this.library.borrow_mut();
-                        lib.merge(found);
-                        let save_res = lib.save();
-                        let items = lib.items.clone();
-                        drop(lib);
-                        if let Err(err) = save_res {
-                            ui::toast(Toast::new("保存媒体库失败").description(err).error());
+                        let mut store = this.library.borrow_mut();
+                        if let LibraryStore::Loaded(library) = &mut *store {
+                            library.merge(found);
+                            let save_res = library.save();
+                            let items = library.items.clone();
+                            drop(store);
+                            if let Err(err) = save_res {
+                                ui::toast(Toast::new("保存媒体库失败").description(err).error());
+                            }
+                            Some(items)
+                        } else {
+                            None
                         }
-                        items
                     };
-                    this.items.set(merged);
+                    if let Some(items) = merged {
+                        this.items.set(items);
+                    }
                     if auto_play {
                         this.queue.set(new_queue);
-                        this.play(&first_path);
+                        if !subtitles.is_empty() {
+                            *this.pending_subtitles.borrow_mut() = Some(PendingSubtitles {
+                                target_path: first_item.path.clone(),
+                                files: subtitles,
+                            });
+                        } else {
+                            *this.pending_subtitles.borrow_mut() = None;
+                        }
+                        this.play_item(first_item);
                     } else {
-                        this.page.set("视频库".into());
+                        this.navigate_hub(HubPage::Library(LibraryTab::All));
                         ui::toast(Toast::new(format!("已导入 {count} 个视频")).success());
                     }
                 }
@@ -1337,12 +1825,12 @@ impl VetraController {
                     ui::toast(Toast::new("导入失败").description(err).error());
                 }
             }
-        });
+        }));
     }
 
     pub fn pick_subtitle(&self) {
         let this = self.clone();
-        spawn(async move {
+        drop(self.spawn_root(async move {
             let dialog = OpenDialog::files()
                 .title("添加外挂字幕")
                 .filter(FileFilter::new(
@@ -1361,7 +1849,7 @@ impl VetraController {
                     ui::toast(Toast::new("打开字幕失败").description(err).error());
                 }
             }
-        });
+        }));
     }
 
     pub fn take_screenshot(&self) {
@@ -1374,7 +1862,7 @@ impl VetraController {
 
         if settings.screenshot_ask_every_time {
             let this = self.clone();
-            drop(spawn(async move {
+            drop(self.spawn_root(async move {
                 let default_name = format!("Vetra-{stamp}.png");
                 let dialog = SaveDialog::new()
                     .title("保存视频截图")
@@ -1410,7 +1898,7 @@ impl VetraController {
             }));
         } else {
             let bridge = self.bridge.clone();
-            drop(spawn(async move {
+            drop(self.spawn_root(async move {
                 let shot_res = blocking(move || -> Result<String, String> {
                     fs::create_dir_all(&dir)
                         .map_err(|e| format!("创建截图目录失败 ({})：{e}", dir.display()))?;
@@ -1442,13 +1930,15 @@ impl VetraController {
         set_color_scheme(resolved);
         if theme == AppTheme::System {
             let last = Rc::new(RefCell::new(resolved));
-            let handle = set_interval(Duration::from_millis(1500), move || {
-                let next = AppTheme::System.resolve_appearance();
-                let mut prev = last.borrow_mut();
-                if *prev != next {
-                    *prev = next;
-                    set_color_scheme(next);
-                }
+            let handle = self.root_owner.run(|| {
+                set_interval(Duration::from_millis(1500), move || {
+                    let next = AppTheme::System.resolve_appearance();
+                    let mut prev = last.borrow_mut();
+                    if *prev != next {
+                        *prev = next;
+                        set_color_scheme(next);
+                    }
+                })
             });
             *self.theme_watch_task.borrow_mut() = Some(handle);
         }
@@ -1480,7 +1970,7 @@ impl VetraController {
 
     pub fn pick_library_folder(&self) {
         let this = self.clone();
-        drop(spawn(async move {
+        drop(self.spawn_root(async move {
             let dialog = OpenDialog::folders().title("添加媒体库位置");
             match pick_paths(dialog).await {
                 Ok(Some(paths)) => {
@@ -1538,7 +2028,7 @@ impl VetraController {
         self.busy.set(true);
         let this = self.clone();
         let scan_path = PathBuf::from(canonical);
-        drop(spawn(async move {
+        drop(self.spawn_root(async move {
             let res = blocking(move || discover(&[scan_path]))
                 .await
                 .unwrap_or_else(|e| Err(format!("扫描任务异常：{e}")));
@@ -1546,14 +2036,21 @@ impl VetraController {
             match res {
                 Ok(found) => {
                     let total_found = found.len();
-                    let (added_count, snapshot, save_res) = {
-                        let mut lib = this.library.borrow_mut();
-                        let before_len = lib.items.len();
-                        lib.merge(found);
-                        let added_count = lib.items.len().saturating_sub(before_len);
-                        let save_res = lib.save();
-                        let snapshot = lib.items.clone();
-                        (added_count, snapshot, save_res)
+                    let update_res = {
+                        let mut store = this.library.borrow_mut();
+                        if let LibraryStore::Loaded(library) = &mut *store {
+                            let before_len = library.items.len();
+                            library.merge(found);
+                            let added_count = library.items.len().saturating_sub(before_len);
+                            let save_res = library.save();
+                            let snapshot = library.items.clone();
+                            Some((added_count, snapshot, save_res))
+                        } else {
+                            None
+                        }
+                    };
+                    let Some((added_count, snapshot, save_res)) = update_res else {
+                        return;
                     };
                     this.items.set(snapshot);
                     if let Err(err) = save_res {
@@ -1606,15 +2103,19 @@ impl VetraController {
         }
 
         let (removed, snapshot, lib_save_res) = {
-            let mut lib = self.library.borrow_mut();
-            let removed = lib.remove_in_folder(Path::new(folder), &kept_folders);
-            let save_res = if removed.is_empty() {
-                Ok(())
+            let mut store = self.library.borrow_mut();
+            if let LibraryStore::Loaded(library) = &mut *store {
+                let removed = library.remove_in_folder(Path::new(folder), &kept_folders);
+                let save_res = if removed.is_empty() {
+                    Ok(())
+                } else {
+                    library.save()
+                };
+                let snapshot = library.items.clone();
+                (removed, snapshot, save_res)
             } else {
-                lib.save()
-            };
-            let snapshot = lib.items.clone();
-            (removed, snapshot, save_res)
+                (Vec::new(), self.items.get_untracked(), Ok(()))
+            }
         };
 
         if !removed.is_empty() {
@@ -1655,7 +2156,7 @@ impl VetraController {
 
         self.busy.set(true);
         let this = self.clone();
-        drop(spawn(async move {
+        drop(self.spawn_root(async move {
             let res = blocking(move || {
                 let mut scanned_folders = Vec::new();
                 let mut discovered_items = Vec::new();
@@ -1704,17 +2205,26 @@ impl VetraController {
                 return;
             };
 
-            let (added_count, pruned, changed, snapshot, save_res) = {
-                let mut lib = this.library.borrow_mut();
-                let before_len = lib.items.len();
-                let before_items = lib.items.clone();
-                lib.merge(discovered_items);
-                let added_count = lib.items.len().saturating_sub(before_len);
-                let pruned = lib.prune_missing_in_folders(&scanned_folders, &discovered_paths);
-                let changed = added_count > 0 || !pruned.is_empty() || lib.items != before_items;
-                let save_res = if changed { lib.save() } else { Ok(()) };
-                let snapshot = lib.items.clone();
-                (added_count, pruned, changed, snapshot, save_res)
+            let update_res = {
+                let mut store = this.library.borrow_mut();
+                if let LibraryStore::Loaded(library) = &mut *store {
+                    let before_len = library.items.len();
+                    let before_items = library.items.clone();
+                    library.merge(discovered_items);
+                    let added_count = library.items.len().saturating_sub(before_len);
+                    let pruned =
+                        library.prune_missing_in_folders(&scanned_folders, &discovered_paths);
+                    let changed =
+                        added_count > 0 || !pruned.is_empty() || library.items != before_items;
+                    let save_res = if changed { library.save() } else { Ok(()) };
+                    let snapshot = library.items.clone();
+                    Some((added_count, pruned, changed, snapshot, save_res))
+                } else {
+                    None
+                }
+            };
+            let Some((added_count, pruned, changed, snapshot, save_res)) = update_res else {
+                return;
             };
 
             if !pruned.is_empty() {
@@ -1763,7 +2273,8 @@ impl VetraController {
         let removed_thumb_keys: Vec<String> = removed.iter().map(thumbnail_key).collect();
 
         self.items.set(snapshot);
-        self.queue.update(|q| q.retain(|p| !removed_paths.contains(p)));
+        self.queue
+            .update(|q| q.retain(|p| !removed_paths.contains(&p.path)));
         self.selected_paths
             .update(|set| set.retain(|p| !removed_paths.contains(p)));
         self.thumbs.update(|map| {
@@ -1781,14 +2292,14 @@ impl VetraController {
         if self
             .current
             .get_untracked()
-            .is_some_and(|curr| removed_paths.contains(&curr))
+            .is_some_and(|curr| removed_paths.contains(&curr.path))
         {
             self.stop_playback();
         }
 
         if self.manage_mode.get_untracked() {
-            let page = self.page.get_untracked();
-            if self.filtered_items_untracked(page.as_ref()).is_empty() {
+            let tab = self.current_library_tab().unwrap_or(LibraryTab::All);
+            if self.filtered_items_untracked(tab).is_empty() {
                 self.exit_manage_mode();
             }
         }
@@ -1803,7 +2314,7 @@ impl VetraController {
     pub fn pick_screenshot_dir(&self) {
         let this = self.clone();
         let start_dir = self.effective_screenshot_dir();
-        drop(spawn(async move {
+        drop(self.spawn_root(async move {
             let mut dialog = OpenDialog::folders().title("选择截图保存位置");
             if start_dir.is_dir() {
                 dialog = dialog.directory(start_dir);
@@ -1949,14 +2460,33 @@ impl VetraController {
         if paths.is_empty() {
             return;
         }
-        if paths.len() == 1 && is_subtitle(&paths[0]) {
-            if let Some(sub_str) = paths[0].to_str() {
-                self.bridge.add_subtitle(sub_str.to_owned());
+        let mut targets = Vec::new();
+        let mut subtitles = Vec::new();
+        for path in paths {
+            if is_subtitle(&path) {
+                subtitles.push(path);
+            } else {
+                targets.push(path);
+            }
+        }
+        if targets.is_empty() {
+            if self.current.get_untracked().is_some() {
+                for sub in subtitles {
+                    if let Some(sub_str) = sub.to_str() {
+                        self.bridge.add_subtitle(sub_str.to_owned());
+                    }
+                }
                 ui::toast(Toast::new("已加载外挂字幕").success());
+            } else {
+                ui::toast(Toast::new("请先打开视频后再加载外挂字幕").info());
             }
             return;
         }
-        self.import_paths(paths, true);
+        if self.is_focused_player() {
+            self.open_external_targets(targets, subtitles);
+        } else {
+            self.import_paths_with_subtitles(targets, subtitles, true);
+        }
     }
 
     // ---- Seek-bar hover preview (`进度悬浮预览`) ----------------------------
@@ -2025,7 +2555,7 @@ impl VetraController {
         let this = self.clone();
         let path_owned = path.to_owned();
         let token_check = token.clone();
-        spawn(async move {
+        drop(self.spawn_root(async move {
             let res: Result<PreviewFrame, DecodeError> = blocking(move || {
                 let work_token = token.child_with_timeout(Duration::from_secs(8));
                 decoder.presample_keyframe(&work_token, &path_owned, 0.0)
@@ -2041,7 +2571,7 @@ impl VetraController {
                 let actual_sec = clamp_actual_second(pf.actual_second, 0, dur);
                 this.store_anchor_and_maybe_promote(actual_sec, pf.frame);
             }
-        });
+        }));
     }
 
     fn maybe_start_presampling(&self, path: &str, duration: f64) {
@@ -2082,7 +2612,7 @@ impl VetraController {
         }
         let this = self.clone();
         let path_owned = path.to_owned();
-        spawn(async move {
+        drop(self.spawn_root(async move {
             for sec in targets {
                 if token.check().is_err() {
                     break;
@@ -2117,17 +2647,18 @@ impl VetraController {
                     Err(DecodeError::PreviewPending) => {}
                 }
             }
-        });
+        }));
     }
 
     pub fn update_seek_hover(&self, local_x: f32, page_pos: Point<Points>, win_width: f32) {
         self.ingest_played_frames();
 
         let state = self.player_state.get_untracked();
-        let Some(curr_path) = self.current.get_untracked() else {
+        let Some(curr) = self.current.get_untracked() else {
             self.hide_seek_preview();
             return;
         };
+        let curr_path = curr.path;
         let bounds = self.seek_bounds.get_untracked();
         let track_w = bounds.size.width.0;
         if !state.loaded || state.duration <= 0.0 || track_w <= 16.0 {
@@ -2222,7 +2753,7 @@ impl VetraController {
         let tracker_rc = Rc::clone(&self.preview_tracker);
         let preview_bridge = self.preview_bridge.clone();
         let path_for_task = curr_path;
-        spawn(async move {
+        drop(self.spawn_root(async move {
             // 0 ms on initial bar entry; 18 ms light debounce while scrubbing across seconds.
             if was_visible {
                 timer(Duration::from_millis(18)).await;
@@ -2250,7 +2781,7 @@ impl VetraController {
                 drop(tracker);
                 preview_bridge.set_frame(Some(pf.frame));
             }
-        });
+        }));
     }
 
     fn ensure_preview_damping(&self) {
@@ -2262,7 +2793,7 @@ impl VetraController {
         let target_rc = Rc::clone(&self.preview_target_x);
         let task_rc = Rc::clone(&self.preview_damp_task);
         let mut last_tick = Instant::now();
-        let handle = spawn(async move {
+        let handle = self.spawn_root(async move {
             loop {
                 timer(Duration::from_millis(16)).await;
                 if !preview_visible.get_untracked() {
@@ -2320,8 +2851,17 @@ impl VetraController {
 }
 
 fn file_uri_to_path(uri: &str) -> Option<PathBuf> {
-    let raw = uri.strip_prefix("file://").unwrap_or(uri);
-    if raw.is_empty() {
+    if uri.is_empty() {
+        return None;
+    }
+    let Some(raw) = uri.strip_prefix("file://") else {
+        return Some(PathBuf::from(uri));
+    };
+    let raw = raw
+        .strip_prefix("localhost")
+        .filter(|rest| rest.starts_with('/'))
+        .unwrap_or(raw);
+    if !raw.starts_with('/') {
         return None;
     }
     let mut bytes = Vec::with_capacity(raw.len());
@@ -2466,7 +3006,94 @@ mod tests {
             panic!("expected Run action");
         };
         assert_eq!(cfg.data_dir, PathBuf::from("/tmp/vetra-test"));
-        assert_eq!(cfg.initial_paths, vec![PathBuf::from("movie.mkv")]);
+        assert_eq!(
+            cfg.intent,
+            LaunchIntent::PlayTargets {
+                targets: NonEmptyPaths {
+                    first: PathBuf::from("movie.mkv"),
+                    rest: Vec::new(),
+                },
+                subtitles: Vec::new(),
+            }
+        );
+    }
+
+    #[test]
+    fn classify_activation_handles_empty_files_uris_cwd_subtitles_and_errors() {
+        let cwd = Path::new("/home/tester/Videos");
+
+        let CliAction::Run(empty) = classify_activation::<[&str; 0], &str>([], Some(cwd)).unwrap()
+        else {
+            panic!("expected Run");
+        };
+        assert_eq!(empty.intent, LaunchIntent::OpenHub);
+
+        let CliAction::Run(mixed) = classify_activation(
+            [
+                "-data-dir",
+                "/tmp/custom-data",
+                "relative/clip.mp4",
+                "file:///mnt/media/My%20Movie.mkv",
+                "file://localhost/tmp/%E6%B5%8B%E8%AF%95.webm",
+                "/tmp/100%20literal.mp4",
+                "subs/zh.srt",
+                "file:///mnt/media/track.ASS",
+            ],
+            Some(cwd),
+        )
+        .unwrap() else {
+            panic!("expected Run");
+        };
+        assert_eq!(mixed.data_dir, PathBuf::from("/tmp/custom-data"));
+        assert_eq!(
+            mixed.intent,
+            LaunchIntent::PlayTargets {
+                targets: NonEmptyPaths {
+                    first: PathBuf::from("/home/tester/Videos/relative/clip.mp4"),
+                    rest: vec![
+                        PathBuf::from("/mnt/media/My Movie.mkv"),
+                        PathBuf::from("/tmp/测试.webm"),
+                        PathBuf::from("/tmp/100%20literal.mp4"),
+                    ],
+                },
+                subtitles: vec![
+                    PathBuf::from("/home/tester/Videos/subs/zh.srt"),
+                    PathBuf::from("/mnt/media/track.ASS"),
+                ],
+            }
+        );
+
+        let CliAction::Run(sub_only) =
+            classify_activation(["ep01.vtt", "file:///tmp/ep01.srt"], Some(cwd)).unwrap()
+        else {
+            panic!("expected Run");
+        };
+        assert_eq!(
+            sub_only.intent,
+            LaunchIntent::AttachSubtitles(NonEmptyPaths {
+                first: PathBuf::from("/home/tester/Videos/ep01.vtt"),
+                rest: vec![PathBuf::from("/tmp/ep01.srt")],
+            })
+        );
+
+        let CliAction::Run(after_dash) =
+            classify_activation(["--", "--help.mp4"], Some(cwd)).unwrap()
+        else {
+            panic!("expected Run");
+        };
+        assert_eq!(
+            after_dash.intent,
+            LaunchIntent::PlayTargets {
+                targets: NonEmptyPaths {
+                    first: PathBuf::from("/home/tester/Videos/--help.mp4"),
+                    rest: Vec::new(),
+                },
+                subtitles: Vec::new(),
+            }
+        );
+
+        assert!(classify_activation(["--data-dir"], Some(cwd)).is_err());
+        assert!(classify_activation(["-data-dir"], Some(cwd)).is_err());
     }
 
     #[test]

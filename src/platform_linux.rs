@@ -45,10 +45,10 @@ thread_local! {
 static NEXT_SURFACE_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_PREVIEW_SURFACE_ID: AtomicU64 = AtomicU64::new(1);
 
-fn new_passive_picture() -> gtk::Picture {
+fn new_passive_picture(fit: gtk::ContentFit) -> gtk::Picture {
     let picture = gtk::Picture::new();
     picture.set_can_shrink(true);
-    picture.set_content_fit(gtk::ContentFit::Contain);
+    picture.set_content_fit(fit);
     picture.set_hexpand(true);
     picture.set_vexpand(true);
     // Let clicks, double-clicks, hover, and file drops reach the enclosing NSH View.
@@ -119,7 +119,7 @@ struct GtkVideoSurface {
 
 impl GtkVideoSurface {
     fn new(_context: ComponentContext) -> Self {
-        let picture = new_passive_picture();
+        let picture = new_passive_picture(gtk::ContentFit::Cover);
 
         let id = NEXT_SURFACE_ID.fetch_add(1, Ordering::Relaxed);
         MAIN_THREAD_PICTURE.with(|slot| {
@@ -151,7 +151,7 @@ struct GtkPreviewSurface {
 
 impl GtkPreviewSurface {
     fn new(_context: ComponentContext) -> Self {
-        let picture = new_passive_picture();
+        let picture = new_passive_picture(gtk::ContentFit::Contain);
 
         let id = NEXT_PREVIEW_SURFACE_ID.fetch_add(1, Ordering::Relaxed);
         MAIN_THREAD_PREVIEW_PICTURE.with(|slot| {

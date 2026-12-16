@@ -515,6 +515,26 @@ pub fn active_bridge() -> Option<PlayerBridge> {
     slot.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
+pub(crate) fn cover_render_size(src_w: u32, src_h: u32, view_w: u32, view_h: u32) -> (u32, u32) {
+    const MIN_DIM: u32 = 16;
+    const MAX_W: u32 = 1920;
+    const MAX_H: u32 = 1080;
+
+    if src_w == 0 || src_h == 0 {
+        return (MIN_DIM, MIN_DIM);
+    }
+
+    let sw = src_w as f64;
+    let sh = src_h as f64;
+    let cover_scale = (view_w as f64 / sw).max(view_h as f64 / sh);
+    let max_scale = (MAX_W as f64 / sw).min(MAX_H as f64 / sh).min(1.0);
+    let scale = cover_scale.min(max_scale);
+
+    let w = ((sw * scale).round() as u32).clamp(MIN_DIM, MAX_W);
+    let h = ((sh * scale).round() as u32).clamp(MIN_DIM, MAX_H);
+    (w, h)
+}
+
 fn run_player_actor(
     rx: mpsc::Receiver<PlayerCmd>,
     shared: Arc<SharedState>,
@@ -695,15 +715,13 @@ fn run_player_actor(
         }
 
         if player.state.loaded && player.state.width > 0 && player.state.height > 0 {
-            let (max_w, max_h) = *shared.target_size.lock().unwrap_or_else(|e| e.into_inner());
-            let src_w = player.state.width as u32;
-            let src_h = player.state.height as u32;
-            let mut w = src_w.min(max_w).max(16);
-            let mut h = ((w as u64 * src_h as u64) / src_w.max(1) as u64).max(16) as u32;
-            if h > max_h {
-                w = ((w as u64 * max_h as u64) / h.max(1) as u64).max(16) as u32;
-                h = max_h.max(16);
-            }
+            let (view_w, view_h) = *shared.target_size.lock().unwrap_or_else(|e| e.into_inner());
+            let (w, h) = cover_render_size(
+                player.state.width as u32,
+                player.state.height as u32,
+                view_w,
+                view_h,
+            );
 
             let duration = player.state.duration;
             let position = player.state.position;
@@ -939,5 +957,20 @@ mod tests {
             "unexpected final position: {final_pos}"
         );
         bridge.shutdown();
+    }
+
+    #[test]
+    fn cover_render_size_preserves_aspect_covers_viewport_and_bounds() {
+        assert_eq!(cover_render_size(720, 528, 1280, 720), (720, 528));
+        assert_eq!(cover_render_size(640, 480, 1280, 720), (640, 480));
+        assert_eq!(cover_render_size(1920, 1080, 900, 900), (1600, 900));
+        assert_eq!(cover_render_size(3840, 2160, 1280, 720), (1280, 720));
+        assert_eq!(cover_render_size(3840, 2160, 2560, 1440), (1920, 1080));
+        assert_eq!(cover_render_size(0, 1080, 1280, 720), (16, 16));
+        assert_eq!(cover_render_size(1920, 0, 1280, 720), (16, 16));
+        assert_eq!(cover_render_size(1920, 1080, 0, 0), (16, 16));
+        assert_eq!(cover_render_size(8, 8, 1280, 720), (16, 16));
+        let (sw, sh) = cover_render_size(1920, 1080, 10, 10);
+        assert!(sw >= 16 && sh >= 16 && sw <= 1920 && sh <= 1080);
     }
 }

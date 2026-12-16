@@ -4,6 +4,7 @@
 
 use std::{
     cell::{Cell, RefCell},
+    rc::Rc,
     time::Duration,
 };
 
@@ -120,6 +121,18 @@ pub fn glass_card_bg() -> AdaptiveColor {
 
 pub fn glass_dock_bg() -> AdaptiveColor {
     AdaptiveColor::new(rgba(0xffff_ffe8), rgba(0x080a_0ee0))
+}
+
+pub fn player_scrim_strong() -> AdaptiveColor {
+    AdaptiveColor::new(rgba(0xf8f9_fbd8), rgba(0x0506_08b8))
+}
+
+pub fn player_scrim_mid() -> AdaptiveColor {
+    AdaptiveColor::new(rgba(0xf8f9_fb8c), rgba(0x0506_0870))
+}
+
+pub fn player_scrim_clear() -> AdaptiveColor {
+    AdaptiveColor::new(rgba(0xf8f9_fb00), rgba(0x0506_0800))
 }
 
 pub fn glass_popover_bg() -> AdaptiveColor {
@@ -1340,7 +1353,8 @@ pub fn bind_stagger_reveal<const N: usize>(
     open: impl Fn() -> bool + 'static,
     motions: [Motion; N],
 ) {
-    let running = stored(None::<Animation>);
+    let running: Rc<RefCell<Option<Animation>>> = Rc::new(RefCell::new(None));
+    let running_cleanup = Rc::clone(&running);
     // Reveal containers mount content only after `open` turns true, so start
     // `was_open` at `false` to ensure the very first open plays the stagger.
     let was_open = stored(false);
@@ -1359,7 +1373,7 @@ pub fn bind_stagger_reveal<const N: usize>(
             if was_open.replace(is_open) == is_open {
                 return;
             }
-            if let Some(anim) = running.replace(None) {
+            if let Some(anim) = running.borrow_mut().take() {
                 anim.stop();
             }
             let reduced = reduce_motion();
@@ -1377,7 +1391,7 @@ pub fn bind_stagger_reveal<const N: usize>(
                     motions.map(|m| m.animation(stagger_enter_spec())),
                 );
                 let _ = anim.start();
-                running.replace(Some(anim));
+                *running.borrow_mut() = Some(anim);
             } else {
                 let interval = if reduced { 0.0 } else { 20.0 };
                 let anim = Animation::stagger_from(
@@ -1386,13 +1400,13 @@ pub fn bind_stagger_reveal<const N: usize>(
                     motions.map(|m| m.animation(stagger_exit_spec())),
                 );
                 let _ = anim.start();
-                running.replace(Some(anim));
+                *running.borrow_mut() = Some(anim);
             }
         });
     });
 
     cleanup(move || {
-        if let Some(anim) = running.replace(None) {
+        if let Some(anim) = running_cleanup.borrow_mut().take() {
             anim.stop();
         }
     });
@@ -1764,7 +1778,7 @@ pub fn seek_ruler_ticks(count: usize) -> View {
         .items_end()
         .justify_between()
         .w_full()
-        .h(px(7.0))
+        .h(px(5.0))
         .px(px(7.0))
         .pointer_events(PointerEvents::None)
         .accessibility_elements_hidden(true)
@@ -1781,7 +1795,7 @@ pub fn seek_ruler_ticks(count: usize) -> View {
             };
             view()
                 .w(px(1.0))
-                .h(px(if major { 6.0 } else { 3.0 }))
+                .h(px(if major { 5.0 } else { 2.5 }))
                 .rounded(px(RADIUS_FULL))
                 .bg(tint)
         }))
@@ -2266,7 +2280,7 @@ pub fn slider() -> nsh_base::SliderElement {
         .w_full()
         .track_style(|s| {
             s.flex_1()
-                .h(px(tokens::CONTROL_MD))
+                .h(px(18.0))
                 .justify_center()
                 .px(px(SLIDER_THUMB / 2.0))
         })
@@ -3005,5 +3019,23 @@ mod tests {
             assert!(surface.dark.a < 0.25, "dark control surface must stay translucent");
             assert!(surface.light.a < 0.25, "light control surface must stay translucent");
         }
+    }
+
+    #[test]
+    fn player_scrim_tokens_adapt_for_light_and_dark_modes_to_transparent() {
+        let strong = player_scrim_strong();
+        let mid = player_scrim_mid();
+        let clear = player_scrim_clear();
+
+        for stop in [strong, mid, clear] {
+            assert!(stop.light.l > 0.9, "light player scrim must stay pure cold white");
+            assert!(stop.dark.l < 0.1, "dark player scrim must stay deep black");
+            assert_ne!(stop.light, stop.dark, "player scrim must adapt across Light and Dark");
+        }
+
+        assert!(strong.light.a > mid.light.a && mid.light.a > clear.light.a);
+        assert!(strong.dark.a > mid.dark.a && mid.dark.a > clear.dark.a);
+        assert_eq!(clear.light.a, 0.0);
+        assert_eq!(clear.dark.a, 0.0);
     }
 }

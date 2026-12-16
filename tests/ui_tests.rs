@@ -9,7 +9,7 @@ use vetra::{
     library::{Library, Media},
     player_bridge::{active_bridge, active_preview_bridge},
     settings::AppSettings,
-    state::{LaunchConfig, set_test_config},
+    state::{LaunchConfig, LaunchIntent, NonEmptyPaths, set_test_config},
 };
 use nsh_core::prelude::{point, px, size};
 use nsh_engine::EngineConfig;
@@ -38,7 +38,7 @@ fn empty_library_sidebar_navigation_and_settings() {
 
     let mut app = start_headless(LaunchConfig {
         data_dir: dir.path().to_path_buf(),
-        initial_paths: Vec::new(),
+        intent: LaunchIntent::OpenHub,
         silent: true,
         enable_mpv: false,
     });
@@ -137,7 +137,7 @@ fn library_cards_search_favorite_queue_player_and_mini_player() {
 
     let mut app = start_headless(LaunchConfig {
         data_dir: dir.path().to_path_buf(),
-        initial_paths: Vec::new(),
+        intent: LaunchIntent::OpenHub,
         silent: true,
         enable_mpv: false,
     });
@@ -347,7 +347,7 @@ fn seek_preview_overlay_shows_without_loading_text_and_receives_frame() {
 
     let mut app = start_headless(LaunchConfig {
         data_dir: dir.path().to_path_buf(),
-        initial_paths: Vec::new(),
+        intent: LaunchIntent::OpenHub,
         silent: true,
         enable_mpv: true,
     });
@@ -427,7 +427,7 @@ fn smooth_scroll_back_to_top_and_queue_reveal() {
 
     let mut app = start_headless(LaunchConfig {
         data_dir: dir.path().to_path_buf(),
-        initial_paths: Vec::new(),
+        intent: LaunchIntent::OpenHub,
         silent: true,
         enable_mpv: false,
     });
@@ -636,7 +636,7 @@ fn library_header_actions_alignment_scroll_invariance_and_search_clear() {
 
     let mut app = start_headless(LaunchConfig {
         data_dir: dir.path().to_path_buf(),
-        initial_paths: Vec::new(),
+        intent: LaunchIntent::OpenHub,
         silent: true,
         enable_mpv: false,
     });
@@ -812,7 +812,7 @@ fn depth_page_transitions_keep_library_chrome_fixed_and_settle_cleanly() {
 
     let mut app = start_headless(LaunchConfig {
         data_dir: dir.path().to_path_buf(),
-        initial_paths: Vec::new(),
+        intent: LaunchIntent::OpenHub,
         silent: true,
         enable_mpv: false,
     });
@@ -997,7 +997,7 @@ fn identical_library_tabs_do_not_jitter_or_remount_video_covers() {
 
     let mut app = start_headless(LaunchConfig {
         data_dir: dir.path().to_path_buf(),
-        initial_paths: Vec::new(),
+        intent: LaunchIntent::OpenHub,
         silent: true,
         enable_mpv: false,
     });
@@ -1197,7 +1197,7 @@ fn manage_mode_and_card_delete_respect_playing_protection_and_confirm_batch() {
 
     let mut app = start_headless(LaunchConfig {
         data_dir: dir.path().to_path_buf(),
-        initial_paths: Vec::new(),
+        intent: LaunchIntent::OpenHub,
         silent: true,
         enable_mpv: false,
     });
@@ -1443,7 +1443,7 @@ fn seek_bar_drag_and_release_does_not_flicker_or_bounce_back() {
 
     let mut app = start_headless(LaunchConfig {
         data_dir: dir.path().to_path_buf(),
-        initial_paths: Vec::new(),
+        intent: LaunchIntent::OpenHub,
         silent: true,
         enable_mpv: true,
     });
@@ -1534,7 +1534,7 @@ const EMPTY_FOLDERS_CAPTION: &str = "尚未添加媒体库位置。点击「添�
 fn empty_launch(dir: &std::path::Path) -> LaunchConfig {
     LaunchConfig {
         data_dir: dir.to_path_buf(),
-        initial_paths: Vec::new(),
+        intent: LaunchIntent::OpenHub,
         silent: true,
         enable_mpv: false,
     }
@@ -1931,6 +1931,418 @@ fn large_library_settings_roundtrip_preserves_scroll_syncs_mutations_and_stays_f
     assert!(
         app.screen().matches("id:back-to-top").unwrap(),
         "scroll position remains preserved across Settings mutations and Settings re-click"
+    );
+
+    set_test_config(None);
+}
+
+#[test]
+fn now_playing_full_bleed_overlay_header_without_subtitle_and_compact_transport() {
+    let _guard = UI_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempfile::tempdir().expect("tempdir");
+    let video = dir.path().join("full-bleed.mkv");
+    let video_str = video.to_str().expect("utf8");
+
+    let out = Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=320x180:rate=24",
+            "-t",
+            "3",
+            "-c:v",
+            "mpeg4",
+            "-threads",
+            "1",
+            video_str,
+        ])
+        .output()
+        .expect("ffmpeg must be installed");
+    assert!(
+        out.status.success(),
+        "ffmpeg failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let lib_path = dir.path().join("library.json");
+    let mut lib = Library::load(&lib_path).expect("load empty");
+    lib.merge(vec![Media {
+        path: video_str.to_owned(),
+        title: "无黑边测试视频".into(),
+        size: fs::metadata(&video).expect("meta").len() as i64,
+        modified: Utc::now(),
+        position: 0.0,
+        duration: 3.0,
+        last_played: None,
+        favorite: false,
+    }]);
+    lib.save().expect("seed library.json");
+
+    let mut app = start_headless(LaunchConfig {
+        data_dir: dir.path().to_path_buf(),
+        intent: LaunchIntent::OpenHub,
+        silent: true,
+        enable_mpv: true,
+    });
+
+    app.wait_for("text:1 个本地视频").expect("library count");
+    app.press("播放 无黑边测试视频").expect("play test video");
+    app.wait_for("text:00:03").expect("video loaded");
+    app.wait(Duration::from_millis(320))
+        .expect("settle now playing depth transition");
+
+    assert!(app.shows("无黑边测试视频"));
+    assert!(!app.shows("本地播放"));
+    assert!(!app.shows("320 × 180"));
+    assert!(!app.shows("mpeg4"));
+
+    let stage = app
+        .screen()
+        .layout("id:player-video-stage")
+        .expect("query video stage layout")
+        .expect("video stage laid out");
+    let header = app
+        .screen()
+        .layout("id:player-header")
+        .expect("query player header layout")
+        .expect("player header laid out");
+    let transport = app
+        .screen()
+        .layout("id:player-transport-bar")
+        .expect("query transport bar layout")
+        .expect("transport bar laid out");
+
+    let stage_top = stage.bounds.origin.y.0;
+    let stage_bottom = stage_top + stage.bounds.size.height.0;
+    let header_top = header.bounds.origin.y.0;
+    let transport_bottom = transport.bounds.origin.y.0 + transport.bounds.size.height.0;
+
+    assert!(
+        stage_top <= header_top + 1.0,
+        "video stage top ({stage_top}) must cover player header top ({header_top})"
+    );
+    assert!(
+        stage_bottom >= transport_bottom - 1.0,
+        "video stage bottom ({stage_bottom}) must cover transport bar bottom ({transport_bottom})"
+    );
+
+    let seek_bar = app
+        .screen()
+        .layout("id:seek-bar")
+        .expect("query seek-bar layout")
+        .expect("seek-bar laid out");
+    let play_btn = app
+        .screen()
+        .layout("label:暂停")
+        .expect("query pause button layout")
+        .or_else(|| {
+            app.screen()
+                .layout("label:播放")
+                .expect("query play button layout")
+        })
+        .expect("play/pause button laid out");
+
+    let seek_bottom = seek_bar.bounds.origin.y.0 + seek_bar.bounds.size.height.0;
+    let play_top = play_btn.bounds.origin.y.0;
+    let vertical_gap = play_top - seek_bottom;
+    assert!(
+        (0.0..=8.0).contains(&vertical_gap),
+        "seek bar to play/pause vertical gap should be compact (0..=8 pts), got {vertical_gap}"
+    );
+
+    if let Some(bridge) = active_bridge() {
+        bridge.shutdown();
+    }
+    set_test_config(None);
+}
+
+fn generate_test_video(path: &std::path::Path, seconds: u32) {
+    let path_str = path.to_str().expect("utf8 path");
+    let dur = seconds.to_string();
+    let out = Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=320x180:rate=24",
+            "-t",
+            &dur,
+            "-c:v",
+            "mpeg4",
+            "-threads",
+            "1",
+            path_str,
+        ])
+        .output()
+        .expect("ffmpeg must be installed");
+    assert!(
+        out.status.success(),
+        "ffmpeg failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn file_launch_opens_focused_player_without_sidebar_or_library_mutation() {
+    let _guard = UI_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let data_dir = tempfile::tempdir().expect("data dir");
+    let ext_dir = tempfile::tempdir().expect("ext dir");
+
+    let lib_path = data_dir.path().join("library.json");
+    let lib_video = data_dir.path().join("图书馆旧片.mp4");
+    fs::write(&lib_video, b"seeded").expect("write seeded video");
+    let mut lib = Library::load(&lib_path).expect("load empty library");
+    lib.merge(vec![Media {
+        path: lib_video.to_string_lossy().into_owned(),
+        title: "图书馆旧片".into(),
+        size: 1_000_000,
+        modified: Utc::now(),
+        position: 12.0,
+        duration: 120.0,
+        last_played: None,
+        favorite: false,
+    }]);
+    lib.save().expect("seed library.json");
+    let initial_library_bytes = fs::read(&lib_path).expect("read initial library.json");
+
+    let ext_video = ext_dir.path().join("外部测试片.mkv");
+    generate_test_video(&ext_video, 3);
+
+    let mut app = start_headless(LaunchConfig {
+        data_dir: data_dir.path().to_path_buf(),
+        intent: LaunchIntent::PlayTargets {
+            targets: NonEmptyPaths {
+                first: ext_video.clone(),
+                rest: Vec::new(),
+            },
+            subtitles: Vec::new(),
+        },
+        silent: true,
+        enable_mpv: true,
+    });
+
+    app.wait_for("id:player-video-stage")
+        .expect("focused player stage shown immediately");
+    app.wait_for("text:外部测试片")
+        .expect("external video title shown");
+    app.wait_for("text:00:03")
+        .expect("external video loaded and playing in libmpv");
+
+    assert!(
+        app.screen().matches("id:focused-open-library").unwrap(),
+        "focused player header must offer 打开媒体库 button"
+    );
+    assert!(app.screen().matches("label:最小化").unwrap());
+    assert!(app.screen().matches("label:最大化").unwrap());
+    assert!(app.screen().matches("label:关闭窗口").unwrap());
+
+    assert!(
+        !app.screen().matches("label:主导航").unwrap(),
+        "sidebar must not be mounted in FocusedPlayer"
+    );
+    assert!(!app.shows("视频库"));
+    assert!(!app.shows("图书馆旧片"));
+    assert!(!app.shows("正在导入…"));
+
+    let after_library_bytes = fs::read(&lib_path).expect("read library.json after playback");
+    assert_eq!(
+        after_library_bytes, initial_library_bytes,
+        "FocusedPlayer must never overwrite or pollute library.json"
+    );
+
+    if let Some(bridge) = active_bridge() {
+        bridge.shutdown();
+    }
+    set_test_config(None);
+}
+
+#[test]
+fn focused_player_enter_hub_lazily_loads_library_and_keeps_mini_player() {
+    let _guard = UI_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let data_dir = tempfile::tempdir().expect("data dir");
+    let folder_dir = tempfile::tempdir().expect("folder dir");
+    let ext_dir = tempfile::tempdir().expect("ext dir");
+
+    let seeded_video = data_dir.path().join("馆藏影片.mp4");
+    fs::write(&seeded_video, b"seeded").expect("write seeded");
+    let lib_path = data_dir.path().join("library.json");
+    let mut lib = Library::load(&lib_path).expect("load empty");
+    lib.merge(vec![Media {
+        path: seeded_video.to_string_lossy().into_owned(),
+        title: "馆藏影片".into(),
+        size: 2_000_000,
+        modified: Utc::now(),
+        position: 0.0,
+        duration: 90.0,
+        last_played: None,
+        favorite: false,
+    }]);
+    lib.save().expect("save library");
+    let initial_library_bytes = fs::read(&lib_path).expect("read initial library");
+
+    let folder_video = folder_dir.path().join("目录新片.mp4");
+    fs::write(&folder_video, b"folder clip").expect("write folder clip");
+    let settings_path = data_dir.path().join("settings.json");
+    let mut settings = AppSettings::load(&settings_path).expect("load settings");
+    settings
+        .add_library_folder(folder_dir.path())
+        .expect("add folder");
+    settings.save().expect("save settings");
+
+    let ext_video = ext_dir.path().join("直开影片.mkv");
+    generate_test_video(&ext_video, 3);
+
+    let mut app = start_headless(LaunchConfig {
+        data_dir: data_dir.path().to_path_buf(),
+        intent: LaunchIntent::PlayTargets {
+            targets: NonEmptyPaths {
+                first: ext_video.clone(),
+                rest: Vec::new(),
+            },
+            subtitles: Vec::new(),
+        },
+        silent: true,
+        enable_mpv: true,
+    });
+
+    app.wait_for("id:player-video-stage")
+        .expect("focused player shown");
+    app.wait_for("text:00:03").expect("external video playing");
+    assert!(!app.shows("馆藏影片"));
+    assert_eq!(
+        fs::read(&lib_path).expect("read library before enter_hub"),
+        initial_library_bytes,
+        "configured folder rescan must stay deferred while in FocusedPlayer"
+    );
+
+    app.press("id:focused-open-library")
+        .expect("press 打开媒体库");
+    app.wait_for("text:全部视频").expect("hub library visible");
+    app.wait_for("text:馆藏影片")
+        .expect("seeded library item lazily loaded");
+    app.wait_for("text:2 个本地视频")
+        .expect("deferred configured folder rescan completed");
+    assert!(app.shows("目录新片"));
+    assert!(app.screen().matches("label:主导航").unwrap());
+
+    app.wait_for("id:mini-player-open")
+        .expect("active external video continues in mini player");
+    assert!(app.shows("直开影片"));
+
+    let reloaded = Library::load(&lib_path).expect("reload library after enter_hub");
+    assert_eq!(reloaded.items.len(), 2);
+    assert!(
+        !reloaded.items.iter().any(|m| m.title == "直开影片"),
+        "external file must not be added to library.json after entering Hub"
+    );
+
+    if let Some(bridge) = active_bridge() {
+        bridge.shutdown();
+    }
+    set_test_config(None);
+}
+
+#[test]
+fn focused_player_escape_does_not_open_library_and_closes_overlays() {
+    let _guard = UI_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let data_dir = tempfile::tempdir().expect("data dir");
+    let ext_dir = tempfile::tempdir().expect("ext dir");
+    let ext_video = ext_dir.path().join("单集片.mkv");
+    fs::write(&ext_video, b"dummy video").expect("write dummy");
+
+    let mut app = start_headless(LaunchConfig {
+        data_dir: data_dir.path().to_path_buf(),
+        intent: LaunchIntent::PlayTargets {
+            targets: NonEmptyPaths {
+                first: ext_video,
+                rest: Vec::new(),
+            },
+            subtitles: Vec::new(),
+        },
+        silent: true,
+        enable_mpv: false,
+    });
+
+    app.wait_for("id:player-video-stage")
+        .expect("focused player shown");
+    app.wait_for("text:单集片").expect("title shown");
+
+    app.press("字幕与音轨").expect("open tracks panel");
+    app.wait_for("text:添加外挂字幕").expect("tracks bar shown");
+    app.press_key("escape").expect("press esc to close tracks");
+    app.wait_for_gone("text:添加外挂字幕", nsh_testing::WAIT)
+        .expect("tracks bar closed");
+    assert!(app.screen().matches("id:focused-open-library").unwrap());
+    assert!(!app.shows("视频库"));
+
+    app.press("label:播放队列").expect("open queue panel");
+    app.wait_for("text:浏览媒体库").expect("queue panel shown");
+    app.press_key("escape").expect("press esc to close queue");
+    app.wait_for_gone("text:浏览媒体库", nsh_testing::WAIT)
+        .expect("queue panel closed");
+    assert!(app.screen().matches("id:focused-open-library").unwrap());
+    assert!(!app.shows("视频库"));
+
+    app.press_key("escape").expect("press esc again");
+    app.wait(Duration::from_millis(120)).expect("settle");
+    assert!(app.screen().matches("id:focused-open-library").unwrap());
+    assert!(!app.screen().matches("label:主导航").unwrap());
+    assert!(!app.shows("视频库"));
+    assert!(!data_dir.path().join("library.json").exists());
+
+    set_test_config(None);
+}
+
+#[test]
+fn focused_player_multi_file_and_directory_launch_queues_externally() {
+    let _guard = UI_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let data_dir = tempfile::tempdir().expect("data dir");
+    let media_dir = tempfile::tempdir().expect("media dir");
+
+    fs::write(media_dir.path().join("01-第一集.mkv"), b"ep1").expect("ep1");
+    fs::write(media_dir.path().join("02-第二集.mp4"), b"ep2").expect("ep2");
+    fs::write(media_dir.path().join("readme.txt"), b"ignore").expect("ignore");
+
+    let mut app = start_headless(LaunchConfig {
+        data_dir: data_dir.path().to_path_buf(),
+        intent: LaunchIntent::PlayTargets {
+            targets: NonEmptyPaths {
+                first: media_dir.path().to_path_buf(),
+                rest: Vec::new(),
+            },
+            subtitles: Vec::new(),
+        },
+        silent: true,
+        enable_mpv: false,
+    });
+
+    app.wait_for("id:player-video-stage")
+        .expect("focused player shown");
+    app.wait_for("text:01-第一集")
+        .expect("first discovered video playing");
+    assert!(!app.screen().matches("label:主导航").unwrap());
+
+    app.press("label:播放队列").expect("open queue panel");
+    app.wait_for("text:浏览媒体库").expect("queue panel shown");
+    assert!(app.shows("2"), "queue badge should show 2 videos");
+    assert!(app.screen().matches("label:播放队列项 01-第一集").unwrap());
+    assert!(app.screen().matches("label:播放队列项 02-第二集").unwrap());
+    assert!(!app.shows("readme"));
+
+    app.press("label:播放队列项 02-第二集")
+        .expect("switch to second video");
+    app.wait_for("text:02-第二集")
+        .expect("second video active");
+    assert!(app.screen().matches("id:focused-open-library").unwrap());
+    assert!(!app.screen().matches("label:主导航").unwrap());
+    assert!(
+        !data_dir.path().join("library.json").exists(),
+        "directory launch in FocusedPlayer must never create library.json"
     );
 
     set_test_config(None);

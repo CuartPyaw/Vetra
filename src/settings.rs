@@ -79,6 +79,8 @@ pub struct AppSettings {
     pub screenshot_dir: Option<String>,
     #[serde(default)]
     pub screenshot_ask_every_time: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub volume: Option<u8>,
     #[serde(skip)]
     file: PathBuf,
 }
@@ -98,6 +100,7 @@ impl AppSettings {
         };
         let mut settings: Self = serde_json::from_slice(&data)
             .map_err(|err| format!("设置文件无法读取，已保留原文件 {}：{err}", path.display()))?;
+        settings.volume = settings.volume.map(|v| v.min(100));
         settings.file = path;
         Ok(settings)
     }
@@ -193,11 +196,20 @@ impl AppSettings {
         self.library_folders.len() != before
     }
 
+    pub fn clamped_volume(&self) -> Option<f64> {
+        self.volume.map(|v| f64::from(v.min(100)))
+    }
+
+    pub fn set_volume(&mut self, volume: f64) {
+        self.volume = Some(volume.round().clamp(0.0, 100.0) as u8);
+    }
+
     pub fn reset_defaults(&mut self) {
         self.theme = AppTheme::Dark;
         self.library_folders.clear();
         self.screenshot_dir = None;
         self.screenshot_ask_every_time = false;
+        self.volume = None;
     }
 }
 
@@ -438,5 +450,45 @@ mod tests {
             Path::new("/media/movies2/a.mp4"),
             Path::new("/media/movies")
         ));
+    }
+
+    #[test]
+    fn volume_roundtrip_clamping_and_default_omission() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("settings.json");
+
+        let mut settings = AppSettings::load(&file).expect("load missing");
+        assert_eq!(settings.volume, None);
+        assert_eq!(settings.clamped_volume(), None);
+        settings.save().expect("save default");
+        let default_raw = fs::read_to_string(&file).expect("read default json");
+        assert!(
+            !default_raw.contains("\"volume\""),
+            "None volume must be omitted from JSON, got: {default_raw}"
+        );
+
+        settings.set_volume(73.4);
+        assert_eq!(settings.volume, Some(73));
+        assert_eq!(settings.clamped_volume(), Some(73.0));
+        settings.save().expect("save with volume");
+        let reloaded = AppSettings::load(&file).expect("reload volume");
+        assert_eq!(reloaded.volume, Some(73));
+
+        settings.set_volume(150.0);
+        assert_eq!(settings.volume, Some(100));
+        settings.set_volume(-12.0);
+        assert_eq!(settings.volume, Some(0));
+
+        fs::write(&file, r#"{"theme":"dark","volume":200}"#).expect("write high volume");
+        let clamped = AppSettings::load(&file).expect("load high volume");
+        assert_eq!(clamped.volume, Some(100));
+        assert_eq!(clamped.clamped_volume(), Some(100.0));
+
+        let mut resettable = clamped;
+        resettable.reset_defaults();
+        assert_eq!(resettable.volume, None);
+        resettable.save().expect("save reset");
+        let after_reset = fs::read_to_string(&file).expect("read after reset");
+        assert!(!after_reset.contains("\"volume\""));
     }
 }
